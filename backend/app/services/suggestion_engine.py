@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from app.services.score_engine import SECTION_LABELS, label_for_score
+from app.services.optimized_resume import build_vocational_guidance
 
 
 def build_diagnosis(
@@ -60,6 +61,8 @@ def build_suggestions(
         ]
 
     suggestions: list[str] = []
+    for item in build_vocational_guidance(sections):
+        suggestions.append(f"{item['section']}方面，{item['advice']}")
     if evidence["missing_sections"]:
         suggestions.append(_missing_section_suggestion(evidence["missing_sections"]))
     if _is_new_media_context(match_result, evidence):
@@ -168,11 +171,22 @@ def build_structured_suggestions(
                     "evidence": weak_line or f"{label_for_score(key)}维度规则评分 {score} 分",
                     "impact": "会拉低综合得分与岗位匹配判断",
                     "direction": "优先补齐该维度对应模块的内容与证据",
-                    "example": "参见优化改写 Tab 中的 STAR 成稿参考",
+                    "example": "参见诊断报告与建议中的逐句对照，优先补充实训任务和实际成果。",
                 }
             )
 
-    items = _dedupe_structured(items)
+    vocational_items = []
+    for item in build_vocational_guidance(sections):
+        if item["section"] not in {"实习实训", "项目经历", "技能证书"}:
+            continue
+        vocational_items.append({
+            "problem": f"{item['section']}证据核对",
+            "evidence": "依据当前简历可识别的栏目与文字",
+            "impact": "实践和技能证据有助于说明岗位操作能力",
+            "direction": item["advice"],
+            "example": "仅填写真实经历或已取得的证书，按实际记录补充任务量和成果。",
+        })
+    items = _dedupe_structured(vocational_items + items)
     return items[:8] or [
         {
             "problem": "整体结构较完整",

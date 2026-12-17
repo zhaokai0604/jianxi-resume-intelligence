@@ -581,6 +581,14 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
     target = rewrite_preview.get("target_position") or ""
     if target and target != "目标岗位":
         doc.add_paragraph(f"目标岗位：{target}")
+    optimized = rewrite_preview.get("optimized_resume") or {}
+    guidance = optimized.get("vocational_guidance") or []
+    if guidance:
+        doc.add_heading("职业院校实践与技能建议", level=1)
+        for item in guidance:
+            paragraph = doc.add_paragraph(style="List Bullet")
+            paragraph.add_run(f"{item['section']}  ").bold = True
+            paragraph.add_run(item["advice"])
     doc.add_heading("实习与实践量化建议", level=1)
     doc.add_paragraph("根据真实记录补充任务数量、覆盖范围、耗时、质量变化或交付物。例如测试用例数、处理的数据量、完成的报告份数。没有可靠记录时可写明具体任务和方法，无须编造数字。")
     _add_rewrite_comparison_docx(doc, rewrite_preview)

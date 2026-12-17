@@ -64,20 +64,54 @@ def _polish_fact_sentence(line: str, section: str) -> str:
     return text + ("。" if text and line.rstrip().endswith("。") else "")
 
 
+_CERTIFICATE_RE = re.compile(r"职业资格|职业技能等级|技能等级|资格证|技能证|计算机[一二三四1234]级|电工证|焊工证|证书", re.I)
+
+
+def build_vocational_guidance(sections: dict[str, list[str]]) -> list[dict[str, str]]:
+    """根据已识别栏目提示可核实的职业实践证据。"""
+    all_text = "\n".join(str(line) for lines in sections.values() if isinstance(lines, list) for line in lines)
+    categories = (
+        ("实习实训", bool(sections.get("internship")),
+         "围绕岗位任务写明实习单位或实训场景、本人分工、使用的设备或工具、操作过程和实际交付。",
+         "如参加过企业实习、岗位实训或生产性实训，可补充场景、本人任务和交付物；尚未参加可先规划相关实践。"),
+        ("项目经历", bool(sections.get("projects")),
+         "写清项目解决的问题、本人负责的模块、操作方法和验收结果；有记录时补充任务量或耗时。",
+         "如做过课程设计、技能竞赛或校企项目，可选与目标岗位相关的项目，写清本人任务和成果。"),
+        ("技能证书", bool(_CERTIFICATE_RE.search(all_text)),
+         "核对证书全称、等级、发证机构及取得时间，说明与岗位技能的关系。",
+         "如已取得岗位相关职业资格或技能等级证书，可补充证书全称、等级、机构和时间；未取得可列为学习计划。"),
+        ("岗位技能应用", bool(sections.get("skills")),
+         "将技能与真实实训或项目任务对应，说明使用工具完成了什么，保持熟练程度与实际一致。",
+         "如掌握岗位相关工具或操作技能，可补充使用场景、完成任务及熟练程度。"),
+    )
+    return [{"section": title, "advice": present if found else missing}
+            for title, found, present, missing in categories]
+
+
 def _experience_detail_prompt(line: str, section: str) -> str:
-    """只为经历中的信息缺口提供核实问题，供文末对照表使用。"""
+    """为职业实践、技能与证书提供基于原句的核实方向。"""
+    if _CERTIFICATE_RE.search(line):
+        return "可核对证书全称、等级、发证机构和取得时间，并说明相关技能在实训中的应用。"
+    if section == "skills":
+        if re.search(r"Python|SQL|MySQL|Java|Git|Linux|Postman", line, re.I):
+            return "可结合实际课程实训、软件项目或岗位实习，写明使用该工具完成的数据处理、开发或测试任务及交付物。"
+        if re.search(r"PLC|电气|机电|制图|CAD|焊接|机器人", line, re.I):
+            return "可结合设备实训或企业实践，写明操作对象、工具设备、调试或检测任务；有记录时补充完成数量。"
+        return "可结合真实实训或项目，补充该技能用于哪项操作、使用什么工具、完成了什么任务。"
+    if section == "awards":
+        return "如与技能竞赛或实践项目有关，可补充项目名称、本人分工、获奖级别及实际成果。"
     if section not in {"internship", "projects", "campus", "others"}:
         return ""
     if re.search(r"数据清洗|统计分析|数据处理|数据可视化", line):
-        return "如有记录，可补充处理的数据条数、采用的清洗规则或产出图表数量，并说明图表用途。"
+        return "可结合实训或项目说明数据来源、清洗方法和图表用途；有记录时补充处理条数或图表数量。"
     if re.search(r"测试|检查|反馈问题", line):
-        return "如有记录，可补充测试用例数、覆盖的功能模块数、发现的问题数及实际处理情况。"
+        return "可说明实践中的测试步骤、问题反馈与处理情况；有记录时补充测试用例数、覆盖模块数和问题数。"
     if re.search(r"学习委员|学习管理", line):
         return "可按实际记录补充服务的班级人数、组织学习活动次数或资料整理份数，并说明本人负责的工作。"
     if re.search(r"技能竞赛|志愿服务", line):
         return "可分别补充竞赛项目与本人分工、志愿服务时长或服务人次，数字须有记录支持。"
-    if re.search(r"项目|实训|实习|协助|参与|负责", line) and len(line) < 45:
-        return "可补充本人承担的任务、完成的交付物数量或实际耗时，有记录时再填写。"
+    if re.search(r"项目|实训|实习|协助|参与|参加|负责|完成|担任", line):
+        return "可补充实习、实训或项目的具体任务、使用工具和交付物；有记录时写明任务量或耗时。"
     return ""
 
 
@@ -151,6 +185,7 @@ def build_optimized_resume(
                         "original": normalized,
                         "optimized": "删除空泛评价，优先在实习或项目经历中写清本人承担的任务与协作结果。",
                         "change_type": "remove",
+                        "advice": "可用真实实习、实训或技能竞赛中的协作实例说明岗位能力。",
                     })
                 continue
             polished = _polish_fact_sentence(cleaned, key)
@@ -222,6 +257,7 @@ def build_optimized_resume(
         "sections": optimized,
         "document_text": "\n".join(document_lines).strip(),
         "diffs": diffs,
+        "vocational_guidance": build_vocational_guidance(optimized),
         "change_count": rewrite_count,
     }
 

@@ -3,6 +3,23 @@ from app.services.score_engine import build_evidence, score_resume
 from app.services.skill_graph import build_skill_graph_hints, load_skill_graph
 
 
+def test_vocational_guidance_distinguishes_existing_evidence_from_missing():
+    result = build_optimized_resume(
+        {
+            "internship": ["负责设备检查与调试"],
+            "skills": ["熟悉PLC编程"],
+            "awards": ["取得电工证"],
+        },
+        [],
+    )
+    guidance = {item["section"]: item["advice"] for item in result["vocational_guidance"]}
+    assert "本人分工" in guidance["实习实训"]
+    assert "如做过" in guidance["项目经历"]
+    assert "等级" in guidance["技能证书"]
+    assert "设备实训" in next(item["advice"] for item in result["diffs"] if item["original"] == "熟悉PLC编程")
+    assert "证书全称" in next(item["advice"] for item in result["diffs"] if item["original"] == "取得电工证")
+
+
 def test_comparison_excludes_cosmetic_edits_and_adds_specific_detail_questions():
     result = build_optimized_resume(
         {
@@ -19,7 +36,7 @@ def test_comparison_excludes_cosmetic_edits_and_adds_specific_detail_questions()
     assert "反馈给小组成员" in result["sections"]["projects"][1]
     assert result["sections"]["skills"] == ["Python基础语法：可编写简单程序。"]
     assert result["sections"]["awards"] == ["校级优秀学生干部；计算机一级证书。"]
-    assert any("清洗规则" in item.get("advice", "") for item in result["diffs"])
+    assert any("清洗方法" in item.get("advice", "") for item in result["diffs"])
     assert any("测试用例" in item.get("advice", "") for item in result["diffs"])
 
 

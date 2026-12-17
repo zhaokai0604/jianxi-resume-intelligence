@@ -670,6 +670,14 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div v-if="optimizedResume?.vocational_guidance?.length" class="vocational-guidance">
+          <h4>职业院校实践与技能建议</h4>
+          <ul class="numbered-list">
+            <li v-for="item in optimizedResume.vocational_guidance" :key="item.section">
+              <strong>{{ item.section }}：</strong>{{ item.advice }}
+            </li>
+          </ul>
+        </div>
         <div v-if="draftCompareItems.length" class="table-scroll">
           <h4>修改建议对照</h4>
           <table class="rewrite-comparison-table">
