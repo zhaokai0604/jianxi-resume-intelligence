@@ -75,7 +75,7 @@ const optimizedSections = computed(() => optimizedResume.value?.sections || {})
 const hasOptimizedDraft = computed(
   () => Boolean(optimizedResume.value?.document_text || optimizedDiffs.value.length || rewriteItems.value.length),
 )
-const draftCompareItems = computed(() => (optimizedDiffs.value.length ? optimizedDiffs.value : rewriteItems.value))
+const draftCompareItems = computed(() => (optimizedResume.value ? optimizedDiffs.value : rewriteItems.value))
 
 function changeTypeLabel(value) {
   const key = String(value || '').trim().toLowerCase()
@@ -671,56 +671,27 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="rewrite-legend" aria-hidden="true">
-          <span>初稿</span>
-          <ArrowRight :size="14" />
-          <span>优化稿（可复制）</span>
-        </div>
-
-        <div class="rewrite-list">
-          <article
-            v-for="(item, index) in draftCompareItems"
-            :key="`diff-${index}`"
-            class="rewrite-item"
-          >
-            <header class="rewrite-item-head">
-              <div class="rewrite-item-tags">
-                <i class="rewrite-index">{{ index + 1 }}</i>
-                <span class="subtle-pill">{{ item.section || item.section_key || '改动' }}</span>
-                <span v-if="item.focus" class="subtle-pill soft">{{ item.focus }}</span>
-                <span v-if="item.change_type" class="subtle-pill soft">{{ changeTypeLabel(item.change_type) }}</span>
-              </div>
-              <button
-                type="button"
-                class="text-link copy-btn"
-                @click="handleCopy(item.optimized || item.suggested)"
-              >
-                <Copy :size="14" />复制优化稿
-              </button>
-            </header>
-            <div class="rewrite-compare">
-              <div class="rewrite-col original">
-                <p>{{ item.original || '（新增内容）' }}</p>
-              </div>
-              <div class="rewrite-arrow" aria-hidden="true">
-                <ArrowRight :size="16" />
-              </div>
-              <div class="rewrite-col suggested">
-                <p>{{ item.optimized || item.suggested }}</p>
-              </div>
-            </div>
-          </article>
-        </div>
-
-        <details v-if="Object.keys(optimizedSections).length" class="optimized-full-doc">
-          <summary>预览完整优化稿正文</summary>
+        <section v-if="Object.keys(optimizedSections).length" class="optimized-full-doc">
+          <h4>优化稿正文</h4>
           <div class="optimized-full-body">
             <div v-for="(lines, key) in optimizedSections" :key="key" class="optimized-section-block">
               <h4>{{ platform.sectionLabel(key) || key }}</h4>
               <p v-for="(line, lineIndex) in lines" :key="`${key}-${lineIndex}`">{{ line }}</p>
             </div>
           </div>
-        </details>
+        </section>
+        <div v-if="draftCompareItems.length" class="table-scroll">
+          <h4>优化前后对照</h4>
+          <table class="rewrite-comparison-table">
+            <thead><tr><th>修改前的语句</th><th>修改后的建议</th></tr></thead>
+            <tbody>
+              <tr v-for="(item, index) in draftCompareItems" :key="index">
+                <td>{{ item.original || '原稿无对应语句' }}</td>
+                <td>{{ item.optimized || item.suggested }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </section>
       <section v-else class="panel rewrite-empty-panel">
         <div class="panel-heading">

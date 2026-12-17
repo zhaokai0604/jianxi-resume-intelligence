@@ -3,6 +3,21 @@ from app.services.score_engine import build_evidence, score_resume
 from app.services.skill_graph import build_skill_graph_hints, load_skill_graph
 
 
+def test_optimized_resume_omits_academic_details_and_keeps_practical_facts():
+    result = build_optimized_resume(
+        {
+            "education": ["某职业学院 机电一体化，学分：120", "GPA：3.8"],
+            "projects": ["本人负责了电气接线与设备调试"],
+            "summary": ["沟通能力很强，工作态度良好"],
+        },
+        [],
+    )
+    assert result["sections"]["education"] == ["某职业学院 机电一体化"]
+    assert result["sections"]["projects"] == ["负责电气接线与设备调试"]
+    assert not result["sections"]["summary"]
+    assert any(item["change_type"] == "remove" for item in result["diffs"])
+
+
 def test_skill_graph_loads_and_hints_parent_skill():
     graph = load_skill_graph()
     assert graph.get("by_id")
@@ -44,7 +59,8 @@ def test_build_optimized_resume_replaces_lines():
             }
         ],
     )
-    assert optimized["change_count"] >= 1
+    assert optimized["sections"]["projects"] == ["参与数据分析项目，负责数据清洗"]
+    assert not optimized["sections"].get("skills") == ["数据分析"]
     assert "数据分析师" in optimized["document_text"]
     assert any("数据清洗" in line for line in optimized["sections"]["projects"])
 

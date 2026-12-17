@@ -17,7 +17,33 @@ _SECTION_LABELS = {
     "others": "其他",
 }
 
-_PLACEHOLDER_HINT = "【待补充：职责细节或真实产出，勿编造】"
+_ACADEMIC_DETAIL = re.compile(
+    r"^(?:[\s•·\-]*)(?:学分|绩点|GPA|平均成绩|平均分|学业成绩|专业排名|课程成绩|成绩单|成绩|排名)(?:\s*[:：]|\s+\d|\d|$)",
+    re.I,
+)
+_ACADEMIC_SUFFIX = re.compile(
+    r"(?:[，,；;|｜]\s*|\s{2,})(?:学分|绩点|GPA|平均成绩|平均分|学业成绩|专业排名|课程成绩|成绩)\s*[:：]?[^，,；;|｜]*",
+    re.I,
+)
+_GENERIC_SUMMARY = re.compile(r"沟通能力很强|工作态度良好|性格开朗|吃苦耐劳|责任心强|学习能力强|综合素质良好")
+_ADVICE_TEXT = re.compile(r"待补充|建议|可补充|请填写|实际场景|勿编造|__|问题定义→|覆盖岗位关键词")
+
+
+def _resume_sentence(line: str, section: str) -> str:
+    """整理已有事实，保留任务、工具和结果的原始含义。"""
+    line = re.sub(r"^[\s•●▪\-]+", "", str(line)).strip()
+    if section == "education":
+        line = _ACADEMIC_SUFFIX.sub("", line).strip(" ，,；;|｜")
+        if _ACADEMIC_DETAIL.search(line):
+            return ""
+    if section == "summary" and _GENERIC_SUMMARY.search(line):
+        return ""
+    if section in {"internship", "projects", "campus"}:
+        line = re.sub(r"^(?:本人|我)(?=负责|参与|协助|使用|完成)", "", line)
+        line = re.sub(r"^(负责|参与|协助|完成)了", r"\1", line)
+        line = re.sub(r"^(?:主要工作|工作内容|项目职责|岗位职责|实践内容)\s*[:：]\s*", "", line)
+        line = re.sub(r"\s*([，。；：])\s*", r"\1", line)
+    return line
 
 
 def build_optimized_resume(
@@ -48,15 +74,29 @@ def build_optimized_resume(
         if original.startswith("（待补充"):
             # 附加提示，不当替换键
             continue
-        replacements[original] = suggested
+        if not _ADVICE_TEXT.search(suggested):
+            replacements[original] = suggested
 
     diffs: list[dict[str, str]] = []
     for key, lines in list(optimized.items()):
         new_lines: list[str] = []
         for line in lines:
             normalized = re.sub(r"\s+", " ", line.strip())
-            suggested = replacements.get(normalized)
-            if suggested:
+            cleaned = _resume_sentence(normalized, key)
+            if not cleaned:
+                if key == "summary" and _GENERIC_SUMMARY.search(normalized):
+                    diffs.append({
+                        "section": _SECTION_LABELS[key],
+                        "section_key": key,
+                        "original": normalized,
+                        "optimized": "删除空泛评价，优先在实习或项目经历中写清本人承担的任务与协作结果。",
+                        "change_type": "remove",
+                    })
+                continue
+            suggested = replacements.get(normalized, cleaned)
+            if key not in {"internship", "projects", "campus", "summary"}:
+                suggested = cleaned
+            if suggested != normalized:
                 new_lines.append(suggested)
                 diffs.append(
                     {
@@ -68,51 +108,8 @@ def build_optimized_resume(
                     }
                 )
             else:
-                new_lines.append(line)
+                new_lines.append(cleaned)
         optimized[key] = new_lines
-
-    for original, suggested in replacements.items():
-        if any(d["original"] == original for d in diffs):
-            continue
-        # 原文未精确落在分节中时，附加到 projects/others
-        bucket = "projects" if optimized.get("projects") is not None else "others"
-        optimized.setdefault(bucket, [])
-        optimized[bucket].append(suggested)
-        diffs.append(
-            {
-                "section": _SECTION_LABELS.get(bucket, bucket),
-                "section_key": bucket,
-                "original": original,
-                "optimized": suggested,
-                "change_type": "append_rewrite",
-            }
-        )
-
-    for hint in skill_hints or []:
-        if not isinstance(hint, dict):
-            continue
-        if hint.get("type") != "parent_skill":
-            continue
-        suggest_skill = str(hint.get("suggest_skill") or "").strip()
-        hit_skill = str(hint.get("hit_skill") or "").strip()
-        if not suggest_skill:
-            continue
-        line = (
-            f"{suggest_skill}：已具备{hit_skill or '相关'}基础，"
-            f"可补充问题定义→分析方法→业务结论的整体描述{_PLACEHOLDER_HINT}"
-        )
-        optimized.setdefault("skills", [])
-        if not any(suggest_skill in existing for existing in optimized["skills"]):
-            optimized["skills"].append(line)
-            diffs.append(
-                {
-                    "section": _SECTION_LABELS.get("skills", "技能特长"),
-                    "section_key": "skills",
-                    "original": "",
-                    "optimized": line,
-                    "change_type": "skill_graph",
-                }
-            )
 
     ordered_keys = [
         "basic_info",
@@ -147,8 +144,7 @@ def build_optimized_resume(
     return {
         "title": f"{target_position or '简历'}优化稿" if target_position else "简历优化稿",
         "target_position": target_position,
-        "summary": summary
-        or f"已在初稿基础上生成优化稿，共 {len(diffs)} 处改动；不足处保留待补充标记，未编造经历。",
+        "summary": f"已整理简历正文，共 {len(diffs)} 处语句调整。逐句改动见文末对照表。",
         "mode": mode,
         "sections": optimized,
         "document_text": "\n".join(document_lines).strip(),

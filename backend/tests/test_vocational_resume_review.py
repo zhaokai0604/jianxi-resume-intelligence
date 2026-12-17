@@ -70,4 +70,4 @@ def test_vocational_resume_without_numbers_scores_on_evidence_and_exports_compar
     for path in (report_path, rewrite_path):
         comparison = Document(path).tables[-1]
         assert [cell.text for cell in comparison.rows[0].cells] == ["修改前的语句", "修改后的建议"]
-        assert any("沟通能力很强" in row.cells[0].text and "本人行动" in row.cells[1].text for row in comparison.rows[1:])
+        assert any("沟通能力很强" in row.cells[0].text and "删除空泛评价" in row.cells[1].text for row in comparison.rows[1:])

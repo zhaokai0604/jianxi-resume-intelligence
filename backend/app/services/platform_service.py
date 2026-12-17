@@ -884,6 +884,14 @@ def record_to_response(
         "job_market_match": job_market_match if isinstance(job_market_match, dict) else {},
     }
     if include_detail:
+        if isinstance(rewrite_preview, dict) and rewrite_preview.get("optimized_resume"):
+            from app.services.optimized_resume import attach_optimized_resume
+
+            source_sections = {
+                key: value for key, value in sections_payload.items()
+                if not str(key).startswith("_") and isinstance(value, list)
+            }
+            rewrite_preview = attach_optimized_resume(rewrite_preview, source_sections)
         scores = loads(record.scores_json, {})
         match_result = loads(record.match_result_json, {})
         if not isinstance(match_result, dict):
@@ -1508,6 +1516,13 @@ def download_rewrite_report_file(record_id: int, request: Request, db: Session) 
     has_optimized = isinstance(preview, dict) and isinstance(preview.get("optimized_resume"), dict)
     if not isinstance(preview, dict) or (not preview.get("items") and not has_optimized):
         raise HTTPException(status_code=400, detail="当前记录没有可用的优化稿。")
+    from app.services.optimized_resume import attach_optimized_resume
+
+    source_sections = {
+        key: value for key, value in sections.items()
+        if not str(key).startswith("_") and isinstance(value, list)
+    }
+    preview = attach_optimized_resume(preview, source_sections)
     path = generate_rewrite_report(record.id, record.original_filename, preview)
     safe_path = resolve_allowed_data_path(path)
     return FileResponse(

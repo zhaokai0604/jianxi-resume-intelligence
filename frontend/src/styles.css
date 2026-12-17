@@ -2798,6 +2798,27 @@ textarea {
   padding-top: 10px;
 }
 
+.rewrite-comparison-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  margin-top: 12px;
+}
+
+.rewrite-comparison-table th,
+.rewrite-comparison-table td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-color, #dce3eb);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.rewrite-comparison-table th {
+  background: #e8eef6;
+  color: #244769;
+}
+
 .optimized-full-doc summary {
   cursor: pointer;
   font-weight: 700;

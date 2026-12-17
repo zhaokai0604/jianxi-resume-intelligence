@@ -1,3 +1,4 @@
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -538,7 +539,7 @@ def _add_rewrite_comparison_docx(doc: Any, preview: dict[str, Any]) -> None:
     optimized = preview.get("optimized_resume")
     if not isinstance(optimized, dict):
         optimized = {}
-    diffs = optimized.get("diffs") or preview.get("items") or []
+    diffs = optimized.get("diffs", []) if optimized else preview.get("items") or []
     rows = [
         (str(item.get("original") or "（原稿无对应语句）"), str(item.get("optimized") or item.get("suggested")))
         for item in diffs
@@ -548,7 +549,7 @@ def _add_rewrite_comparison_docx(doc: Any, preview: dict[str, Any]) -> None:
     if not rows:
         doc.add_paragraph("当前记录没有逐句改写项。")
         return
-    introduction = doc.add_paragraph("请按实际经历核对建议，并补全【待补充】内容后再投递。")
+    introduction = doc.add_paragraph("请核对修改后的表述，确保与实际经历一致。")
     introduction.paragraph_format.keep_with_next = True
     table = doc.add_table(rows=1, cols=2)
     table.style = "Light Shading Accent 1"
@@ -572,14 +573,44 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
     doc = _new_docx("职途智诊 · 简历优化稿")
     optimized = rewrite_preview.get("optimized_resume") if isinstance(rewrite_preview, dict) else None
     if isinstance(optimized, dict) and (optimized.get("sections") or optimized.get("document_text")):
-        doc.add_heading(str(optimized.get("title") or "简历优化稿"), level=0)
-        doc.add_paragraph(f"来源初稿：{filename}")
-        doc.add_paragraph(f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        doc.add_paragraph(str(optimized.get("summary") or rewrite_preview.get("summary") or ""))
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from docx.shared import Inches, Pt, RGBColor
+
+        section = doc.sections[0]
+        section.left_margin = section.right_margin = Inches(0.85)
+        normal = doc.styles["Normal"]
+        normal.font.size = Pt(11)
+        normal.font.color.rgb = RGBColor.from_string("253247")
+        normal.paragraph_format.line_spacing = 1.25
+        title = doc.styles["Title"]
+        title.font.size = Pt(24)
+        title.font.color.rgb = RGBColor.from_string("17365D")
+        heading = doc.styles["Heading 1"]
+        heading.font.size = Pt(14)
+        heading.font.color.rgb = RGBColor.from_string("245782")
+        heading.paragraph_format.space_before = Pt(12)
+        heading.paragraph_format.space_after = Pt(5)
+        heading.paragraph_format.keep_with_next = True
+        sections = optimized.get("sections") if isinstance(optimized.get("sections"), dict) else {}
+        basic_info = sections.get("basic_info") or []
+        name = ""
+        contact_lines = []
+        for line in basic_info:
+            value = str(line).strip()
+            named = re.fullmatch(r"(?:姓名|姓名栏)\s*[:：]\s*(.{2,8})", value)
+            if named:
+                name = named.group(1)
+            else:
+                contact_lines.append(value)
+        doc.add_heading(name or "求职简历", level=0)
+        if contact_lines:
+            doc.add_paragraph("  ｜  ".join(contact_lines))
         target = optimized.get("target_position") or rewrite_preview.get("target_position") or ""
-        if target:
-            doc.add_paragraph(f"目标岗位：{target}")
-        doc.add_paragraph("说明：本文档在初稿基础上打磨生成；【待补充】处请填入真实数据，系统未编造经历。")
+        if target and target != "目标岗位":
+            paragraph = doc.add_paragraph()
+            paragraph.add_run("求职意向  ").bold = True
+            paragraph.add_run(str(target))
 
         section_labels = {
             "basic_info": "基本信息",
@@ -592,14 +623,12 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
             "summary": "自我评价/求职意向",
             "others": "其他",
         }
-        sections = optimized.get("sections") if isinstance(optimized.get("sections"), dict) else {}
         ordered = [
-            "basic_info",
-            "education",
+            "skills",
             "internship",
             "projects",
             "campus",
-            "skills",
+            "education",
             "awards",
             "summary",
             "others",
@@ -609,15 +638,23 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
             if not lines:
                 continue
             doc.add_heading(section_labels.get(key, key), level=1)
+            border = OxmlElement("w:pBdr")
+            bottom = OxmlElement("w:bottom")
+            for attribute, value in (("val", "single"), ("sz", "6"), ("space", "3"), ("color", "B7C9DA")):
+                bottom.set(qn(f"w:{attribute}"), value)
+            border.append(bottom)
+            doc.paragraphs[-1]._p.get_or_add_pPr().append(border)
             for line in lines:
-                doc.add_paragraph(str(line))
+                style = "List Bullet" if key in {"internship", "projects", "campus"} else None
+                doc.add_paragraph(str(line), style=style)
         for key, lines in sections.items():
-            if key in ordered or not lines:
+            if key in ordered or key == "basic_info" or not lines:
                 continue
             doc.add_heading(section_labels.get(key, key), level=1)
             for line in lines:
                 doc.add_paragraph(str(line))
 
+        doc.add_page_break()
         _add_rewrite_comparison_docx(doc, rewrite_preview)
         doc.save(path)
         return path
