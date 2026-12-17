@@ -13,6 +13,7 @@ from time import perf_counter
 from typing import Any
 
 from app.api.serializers import job_profile_payload
+from app.core.env import is_production_like
 from app.models.entities import JobProfile
 from app.services.document_ingest import ingest_resume
 from app.services.job_market import select_job_for_resume
@@ -38,7 +39,7 @@ def resolve_job_inputs(target_position: str, job_description: str, profile: JobP
 
 def resolve_effective_ai(enable_ai: bool, parse_quality: str, batch_file_count: int = 1) -> tuple[bool, str | None]:
     """Return whether a background AI enhancement request should be attempted."""
-    if not enable_ai:
+    if not enable_ai or is_production_like():
         return False, None
     if parse_quality == "low":
         return False, "正文提取不足，已跳过 AI 增强；请改用可选中文本的 DOCX 或文字版 PDF。"
@@ -107,7 +108,7 @@ def run_analysis_pipeline(
 
     if adopt_market:
         target_position = str(market_match.get("target_position") or target_position)
-        job_description = str(market_match.get("job_description") or job_description)
+        job_description = job_description or str(market_match.get("job_description") or "")
         market_match = {
             **market_match,
             "adopted_as_target": True,
@@ -190,7 +191,7 @@ def run_analysis_pipeline(
             },
         )
 
-    emit("step", {"step": "score", "message": "正在计算六维评分、语义匹配与低信噪比…"})
+    emit("step", {"step": "score", "message": "正在核对岗位胜任证据与目标岗位要求…"})
     rules_started = perf_counter()
     result = analyze_resume(
         parsed,
@@ -209,7 +210,8 @@ def run_analysis_pipeline(
             result_match["target_position"] = ""
             result_match["target_source"] = "generic"
             result_match["profile"] = "generic"
-            result_match["summary"] = "未指定目标岗位，本次仅进行通用简历分析；下方岗位仅供推荐，不会自动套用。"
+            if not user_supplied_jd:
+                result_match["summary"] = "未指定岗位要求，综合分按简历本身的证据计算。下方岗位可供选择。"
     result["job_market_match"] = market_match
     match_result = result.get("match_result", {}) if isinstance(result.get("match_result"), dict) else {}
     sections = result.get("sections", {}) if isinstance(result.get("sections"), dict) else parsed.get("sections", {}) or {}
@@ -228,7 +230,7 @@ def run_analysis_pipeline(
                 "rule_score": match_result.get("rule_score"),
                 "message": (
                     f"语义分 {match_result.get('semantic_score')}，"
-                    f"规则分 {match_result.get('rule_score')}，融合后 {match_result.get('score')}"
+                    f"规则证据参考分 {match_result.get('rule_score')}"
                 ),
             },
         )
@@ -297,6 +299,7 @@ def run_analysis_pipeline(
     sections_payload["_parse_warnings"] = result.get("parse_warnings", parsed.get("parse_warnings", []))
     sections_payload["_structured_suggestions"] = result.get("structured_suggestions", [])
     sections_payload["_weight_template"] = result.get("weight_template", "default")
+    sections_payload["_weights_used"] = result.get("weights_used", {})
     sections_payload["_score_reliability"] = result.get("score_reliability", "normal")
     sections_payload["_layout_complexity"] = result.get("layout_complexity", parsed.get("layout_complexity", 0.0))
     sections_payload["_evidence_coverage"] = result.get("evidence_coverage", 0.0)

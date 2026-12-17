@@ -81,8 +81,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="简析智评——大学生简历诊断与求职成长平台",
-    description="高校学生求职简历分析与优化平台",
+    title=settings.app_name,
+    description="职业院校技能型岗位简历诊断、岗位匹配与就业指导",
     version=settings.app_version,
     lifespan=lifespan,
 )

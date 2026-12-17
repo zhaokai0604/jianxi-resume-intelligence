@@ -106,6 +106,7 @@ def test_direct_target_payload_is_ignored_when_matching_disabled(client: TestCli
 
     resume = tmp_path / "new-media-resume.docx"
     doc = Document()
+    doc.add_heading("个人简历", level=0)
     doc.add_paragraph("求职者")
     doc.add_paragraph("新媒体专业")
     doc.add_paragraph("参与校园公众号内容编辑与活动宣传")

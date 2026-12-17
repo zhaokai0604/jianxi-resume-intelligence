@@ -1,16 +1,52 @@
 """文档接入层：统一简历文件读取入口。"""
 
+import re
 from pathlib import Path
 
 from app.services.parser import parse_resume
 from app.services.pipeline_utils import CORE_SECTION_KEYS, SECTION_DISPLAY_ORDER, label_for_section, normalize_sections
 from app.services.structured_extract import extract_structured_profile
 
+RESUME_TITLE = re.compile(r"^(?:个人|求职|应聘|中文|英文|我的)?简历$|^(?:resume|résumé|cv|curriculum vitae)$", re.I)
+OTHER_DOCUMENT_TITLE = re.compile(
+    r"(?:会议纪要|会议记录|实验报告|分析报告|工作报告|测试报告|调研报告|项目报告|报告|申请表|通知|"
+    r"公告|邀请函|合同|协议|发票|报价单|岗位说明书|招聘简章|招聘启事|招聘公告|职位描述|"
+    r"课程作业|毕业论文|推荐信|求职信|自荐信|计划书|方案|说明书|成绩单|证书)$|"
+    r"^(?:job description|meeting minutes|invoice|cover letter|transcript|project report)\b",
+    re.I,
+)
+
+
+def validate_resume_document(parsed: dict, sections: dict[str, list[str]]) -> None:
+    lines = [line.strip() for line in str(parsed.get("raw_text") or "").splitlines() if line.strip()]
+    if sum(character.isalnum() for line in lines for character in line) < 20:
+        raise ValueError("正文提取不足，无法确认是否为简历。请上传有可选中文字的 PDF 或 DOCX。")
+    title = re.sub(r"^[#\s]+|[：:\s]+$", "", lines[0])
+    if OTHER_DOCUMENT_TITLE.search(title) and len(title) <= 55:
+        raise ValueError("文件内容更像报告、通知、合同或其他文档，请上传个人求职简历。")
+    groups = (
+        bool(sections.get("education")),
+        any(sections.get(key) for key in ("internship", "projects", "campus")),
+        bool(sections.get("skills")),
+    )
+    contact = parsed.get("contact_entities") or {}
+    identity = bool(parsed.get("name_hint") or contact.get("email") or contact.get("phone"))
+    has_intent = bool(re.search(r"求职意向|应聘岗位|career objective|target position", "\n".join(lines[:12]), re.I))
+    if any(groups) and (
+        RESUME_TITLE.fullmatch(title)
+        or (identity and (sum(groups) >= 2 or has_intent))
+        or (sum(groups) >= 2 and has_intent)
+        or all(groups)
+    ):
+        return
+    raise ValueError("未识别到足够的简历结构。请确认文件包含个人信息或求职意向，以及教育、技能或实践经历。")
+
 
 def ingest_resume(path: Path) -> dict:
     """解析简历并返回平台标准结构。"""
     parsed = parse_resume(path)
     sections = normalize_sections(parsed.get("sections", {}))
+    validate_resume_document(parsed, sections)
     parsed["sections"] = sections
     warnings = parsed.get("parse_warnings") or parsed.get("warnings", [])
     quality = parsed.get("parse_quality", "medium")

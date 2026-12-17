@@ -578,7 +578,7 @@ onBeforeUnmount(() => {
           <ArrowRight :size="14" />
           <span>3. 复制或下载成稿</span>
         </div>
-        <p class="diagnosis-intro">先读诊断与证据，再在下方逐条对照改写；不确定的量化处保留【待补充】，勿编造经历。</p>
+        <p class="diagnosis-intro">先核对诊断引用的证据，再逐条对照改写。请用真实经历补全【待补充】内容。</p>
       </section>
 
       <section v-if="platform.result.structured_suggestions?.length" class="panel evidence-suggestion-panel">
@@ -661,7 +661,7 @@ onBeforeUnmount(() => {
               <Download :size="16" />下载完整优化稿
             </a>
             <button
-              v-if="platform.enableAi || platform.result.rewrite_preview?.mode === 'deepseek'"
+              v-if="platform.enhancedAnalysisEnabled"
               class="secondary-action"
               :disabled="platform.rewritePreviewLoading"
               @click="platform.refreshRewritePreviewForRecord(true)"
@@ -726,11 +726,11 @@ onBeforeUnmount(() => {
         <div class="panel-heading">
           <h3><Wand2 :size="18" /> 初稿 → 优化稿</h3>
         </div>
-        <p class="table-empty">当前记录还没有优化稿，可生成增强改写版。</p>
+        <p class="table-empty">当前记录还没有优化稿，可以根据原文生成改写建议。</p>
         <button
           class="secondary-action"
           :disabled="platform.rewritePreviewLoading"
-          @click="platform.refreshRewritePreviewForRecord(true)"
+          @click="platform.refreshRewritePreviewForRecord(platform.enhancedAnalysisEnabled)"
         >
           <Sparkles :size="16" />{{ platform.rewritePreviewLoading ? '生成中…' : '生成优化稿' }}
         </button>
@@ -753,11 +753,8 @@ onBeforeUnmount(() => {
             <p v-if="platform.result.match_confidence"><strong>匹配置信度：</strong>{{ Math.round((platform.result.match_confidence || 0) * 100) }}%</p>
             <p v-if="platform.result.rule_score != null || platform.result.match_result?.rule_score != null">
               <strong>规则分：</strong>{{ platform.result.rule_score ?? platform.result.match_result?.rule_score }}
-              <template v-if="(platform.result.semantic_score ?? platform.result.match_result?.semantic_score) != null">
+              <template v-if="platform.result.match_result?.score_policy === 'semantic_primary_rule_evidence'">
                 · <strong>语义分：</strong>{{ platform.result.semantic_score ?? platform.result.match_result?.semantic_score }}
-              </template>
-              <template v-if="platform.result.match_backend || platform.result.match_result?.match_backend">
-                · <strong>融合：</strong>{{ platform.result.match_backend || platform.result.match_result?.match_backend }}
               </template>
             </p>
             <p class="match-summary-text">{{ platform.result.match_result?.summary }}</p>

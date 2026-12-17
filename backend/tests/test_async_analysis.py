@@ -92,9 +92,10 @@ def test_single_analysis_direct_upload_returns_processing_and_completes(client: 
     from docx import Document
 
     doc = Document()
-    doc.add_paragraph("鏉庡洓")
-    doc.add_paragraph("鍚庣寮€鍙戝疄涔犵敓")
-    doc.add_paragraph("Python FastAPI SQL")
+    doc.add_heading("个人简历", level=0)
+    doc.add_paragraph("李四")
+    doc.add_paragraph("求职意向：后端开发实习生")
+    doc.add_paragraph("专业技能：Python FastAPI SQL")
     doc.save(resume)
 
     response = client.post(
@@ -102,7 +103,7 @@ def test_single_analysis_direct_upload_returns_processing_and_completes(client: 
         json={
             "filename": "cv-direct.docx",
             "content_base64": base64.b64encode(resume.read_bytes()).decode("ascii"),
-            "target_position": "鍚庣寮€鍙戝疄涔犵敓",
+            "target_position": "后端开发实习生",
             "enable_ai": False,
         },
     )

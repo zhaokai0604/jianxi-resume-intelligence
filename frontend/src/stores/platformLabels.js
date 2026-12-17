@@ -34,11 +34,11 @@ export const SECTION_LABELS = {
 
 const SCORE_DIMENSION_LABELS = {
   content_completeness: '内容完整性',
-  experience_match: '经历相关性',
+  experience_match: '岗位胜任证据',
   language_professionalism: '语言专业性',
   format_standardization: '格式规范性',
-  highlight_strength: '亮点量化程度',
-  job_match: '岗位语义匹配',
+  highlight_strength: '成果可验证性',
+  job_match: '目标岗位匹配',
 }
 
 export function analysisModeLabel(mode) {

@@ -15,7 +15,7 @@ _INSECURE_ADMIN_PASSWORDS = {"ResumeAi@2026", "ChangeThisDemoPassword1", ""}
 
 @dataclass
 class Settings:
-    app_name: str = field(default_factory=lambda: os.getenv("APP_NAME", "简析智评——大学生简历诊断与求职成长平台"))
+    app_name: str = field(default_factory=lambda: os.getenv("APP_NAME", "职途智诊——面向职业院校技能型岗位求职的AI简历诊断与精准就业指导平台"))
     app_env: str = field(default_factory=lambda: os.getenv("APP_ENV", "development").strip().lower())
     app_version: str = field(default_factory=lambda: os.getenv("APP_VERSION", "0.3.0").strip())
     project_root: Path = field(default_factory=project_root)

@@ -17,11 +17,11 @@ def export_stem(filename: str, fallback: str = "简历") -> str:
 
 
 def report_download_name(filename: str, record_id: int, fmt: str, version_no: int = 1) -> str:
-    return f"简析智评_{export_stem(filename)}_v{int(version_no or 1)}_分析报告_{record_id}.{fmt}"
+    return f"职途智诊_{export_stem(filename)}_v{int(version_no or 1)}_分析报告_{record_id}.{fmt}"
 
 
 def rewrite_download_name(filename: str, record_id: int, version_no: int = 1) -> str:
-    return f"简析智评_{export_stem(filename)}_v{int(version_no or 1)}_优化稿_{record_id}.docx"
+    return f"职途智诊_{export_stem(filename)}_v{int(version_no or 1)}_优化稿_{record_id}.docx"
 
 
 def generate_reports(
@@ -36,7 +36,7 @@ def generate_reports(
     selected = formats or ["docx", "pdf"]
     paths: dict[str, Path] = {}
     if "docx" in selected:
-        docx_path = settings.reports_dir / f"{stem}.docx"
+        docx_path = settings.reports_dir / f"{stem}_comparison.docx"
         generate_docx_report(docx_path, filename, result)
         paths["docx"] = docx_path
     if "pdf" in selected:
@@ -68,9 +68,11 @@ def record_to_report_payload(record: Any) -> dict[str, Any]:
         "job_description_present": bool((record.job_description or "").strip()),
         "total_score": record.total_score,
         "scores": loads(record.scores_json, {}),
+        "weights_used": sections.get("_weights_used", {}),
         "diagnosis": loads(record.diagnosis_json, []),
         "suggestions": loads(record.suggestions_json, []),
         "structured_suggestions": sections.get("_structured_suggestions", []),
+        "rewrite_preview": sections.get("_rewrite_preview", {}),
         "match_result": match_result,
         "job_market_match": sections.get("_job_market_match", {}),
         "analysis_mode": record.analysis_mode,
@@ -94,6 +96,8 @@ def ensure_report_file(record: Any, fmt: str) -> Path:
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
     stem = f"analysis_{record.id}"
     path = settings.reports_dir / f"{stem}.{fmt}"
+    if fmt == "docx":
+        path = path.with_name(f"{stem}_comparison.docx")
     if path.exists():
         return path
     payload = record_to_report_payload(record)
@@ -110,6 +114,7 @@ def generate_docx_report(path: Path, filename: str, result: dict[str, Any]) -> N
     from docx import Document
 
     doc = Document()
+    doc.core_properties.title = "职途智诊 · 简历评价报告"
     doc.add_heading("简历评价报告", level=0)
     doc.add_paragraph(f"分析记录：#{result.get('record_id', '')} · v{result.get('version_no', 1)}")
     doc.add_paragraph(f"原始文件：{filename}")
@@ -121,17 +126,22 @@ def generate_docx_report(path: Path, filename: str, result: dict[str, Any]) -> N
     total = result.get("total_score", 0)
     doc.add_paragraph(f"{total} / 100（{_score_grade_label(total)}）")
     match = result.get("match_result", {})
-    if match.get("match_rate") is not None:
+    if "job_match" in (result.get("scores") or {}) and match.get("match_rate") is not None:
         doc.add_paragraph(f"岗位关键词覆盖率：{match.get('match_rate')}%")
     doc.add_heading("分项评分", level=1)
-    table = doc.add_table(rows=1, cols=2)
+    weights = result.get("weights_used") or {}
+    table = doc.add_table(rows=1, cols=3 if weights else 2)
     table.style = "Table Grid"
     table.rows[0].cells[0].text = "维度"
     table.rows[0].cells[1].text = "分数"
+    if weights:
+        table.rows[0].cells[2].text = "计分权重"
     for key, score in result.get("scores", {}).items():
         row = table.add_row().cells
         row[0].text = label_for_score(key)
         row[1].text = str(score)
+        if weights:
+            row[2].text = f"{weights.get(key, 0):.1%}"
     _add_list_section(doc, "问题诊断", result.get("diagnosis", []))
     _add_list_section(doc, "修改建议", result.get("suggestions", []))
     _add_sections_docx(doc, result)
@@ -154,6 +164,7 @@ def generate_docx_report(path: Path, filename: str, result: dict[str, Any]) -> N
         doc.add_paragraph("建议补充关键词：" + "、".join(match["missing_keywords"]))
     _add_job_market_basis_docx(doc, result.get("job_market_match") or {})
     _add_limits_docx(doc, result)
+    _add_rewrite_comparison_docx(doc, result.get("rewrite_preview") or {})
     doc.save(path)
 
 
@@ -506,6 +517,39 @@ def _score_grade_label(score: Any) -> str:
     return "需加强"
 
 
+def _add_rewrite_comparison_docx(doc: Any, preview: dict[str, Any]) -> None:
+    from docx.oxml import OxmlElement
+    from docx.shared import Inches
+
+    optimized = preview.get("optimized_resume")
+    if not isinstance(optimized, dict):
+        optimized = {}
+    diffs = optimized.get("diffs") or preview.get("items") or []
+    rows = [
+        (str(item.get("original") or "（原稿无对应语句）"), str(item.get("optimized") or item.get("suggested")))
+        for item in diffs
+        if isinstance(item, dict) and (item.get("optimized") or item.get("suggested"))
+    ]
+    doc.add_heading("优化前后对照", level=1)
+    if not rows:
+        doc.add_paragraph("当前记录没有逐句改写项。")
+        return
+    doc.add_paragraph("请按实际经历核对建议，并补全【待补充】内容后再投递。")
+    table = doc.add_table(rows=1, cols=2)
+    table.style = "Light Shading Accent 1"
+    table.autofit = False
+    widths = (Inches(2.5), Inches(3.5))
+    for column, width in zip(table.columns, widths):
+        column.width = width
+    header = table.rows[0]
+    header._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    for index, values in enumerate([("修改前的语句", "修改后的建议"), *rows]):
+        row = header if index == 0 else table.add_row()
+        for cell, width, value in zip(row.cells, widths, values):
+            cell.width = width
+            cell.text = value
+
+
 def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict[str, Any]) -> Path:
     """导出基于初稿的完整优化稿；若无 optimized_resume 则回退为逐条改写参考。"""
     from docx import Document
@@ -513,6 +557,7 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
     path = settings.reports_dir / f"rewrite_{record_id}.docx"
     doc = Document()
+    doc.core_properties.title = "职途智诊 · 简历优化稿"
     optimized = rewrite_preview.get("optimized_resume") if isinstance(rewrite_preview, dict) else None
     if isinstance(optimized, dict) and (optimized.get("sections") or optimized.get("document_text")):
         doc.add_heading(str(optimized.get("title") or "简历优化稿"), level=0)
@@ -561,16 +606,7 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
             for line in lines:
                 doc.add_paragraph(str(line))
 
-        diffs = optimized.get("diffs") if isinstance(optimized.get("diffs"), list) else []
-        if diffs:
-            doc.add_heading("改动对照（初稿 → 优化稿）", level=1)
-            for item in diffs[:20]:
-                if not isinstance(item, dict):
-                    continue
-                doc.add_heading(str(item.get("section") or "改动"), level=2)
-                if item.get("original"):
-                    doc.add_paragraph(f"初稿：{item.get('original')}")
-                doc.add_paragraph(f"优化稿：{item.get('optimized')}")
+        _add_rewrite_comparison_docx(doc, rewrite_preview)
         doc.save(path)
         return path
 
@@ -579,12 +615,6 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
     doc.add_paragraph(f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     doc.add_paragraph(rewrite_preview.get("summary", ""))
     doc.add_paragraph(f"目标岗位：{rewrite_preview.get('target_position', '')}")
-    for item in rewrite_preview.get("items") or []:
-        if not isinstance(item, dict):
-            continue
-        doc.add_heading(str(item.get("section", "优化项")), level=2)
-        doc.add_paragraph(f"原文：{item.get('original', '')}")
-        doc.add_paragraph(f"参考改写：{item.get('suggested', '')}")
-        doc.add_paragraph(f"优化重点：{item.get('focus', '')}")
+    _add_rewrite_comparison_docx(doc, rewrite_preview)
     doc.save(path)
     return path

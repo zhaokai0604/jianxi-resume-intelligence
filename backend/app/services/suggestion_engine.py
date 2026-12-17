@@ -21,13 +21,15 @@ def build_diagnosis(
         diagnosis.append("当前文件正文提取不足，评分仅供参考；请优先确认文件是否为图片版、特殊模板或损坏文件。")
         return diagnosis
 
+    for key, label in (("hard_skill_evidence", "硬技能实践"), ("soft_skill_evidence", "软技能行动")):
+        examples = evidence.get(key) or []
+        if examples:
+            diagnosis.append(f"{label}已体现，例如“{_shorten(examples[0], 72)}”。")
+        elif key == "soft_skill_evidence":
+            diagnosis.append("当前文字中软技能的行动证据较少，可补充真实的沟通确认、协作分工或交接案例。")
     missing_labels = [SECTION_LABELS[key] for key in evidence["missing_sections"]]
     if missing_labels:
         diagnosis.append(f"结构完整性不足：未明显识别到{'、'.join(missing_labels)}，会影响系统对能力证据的判断。")
-    if evidence["experience_line_count"] and evidence["metric_line_count"] == 0:
-        diagnosis.append("经历描述缺少量化结果，当前更像职责罗列，亮点说服力不足。")
-    elif evidence["metric_line_count"]:
-        diagnosis.append(f"已识别到 {evidence['metric_line_count']} 条量化表达，可继续把数据结果前置到每段经历中。")
     if evidence["weak_experience_lines"]:
         diagnosis.append(f"部分经历缺少结果闭环，例如“{_shorten(evidence['weak_experience_lines'][0])}”。")
     if evidence["vague_lines"]:
@@ -37,11 +39,11 @@ def build_diagnosis(
     if match_result.get("target_source") == "detected" and match_result.get("target_position"):
         diagnosis.append(f"已从简历中识别到求职意向：{match_result['target_position']}。")
     if match_result.get("missing_keywords"):
-        diagnosis.append(f"目标岗位关键词覆盖不足，优先补充：{'、'.join(match_result['missing_keywords'][:6])}。")
+        diagnosis.append(f"目标岗位要求中，简历尚未体现：{'、'.join(match_result['missing_keywords'][:6])}。")
     for key, score in scores.items():
         if score < 60:
-            diagnosis.append(f"{label_for_score(key)}明显偏弱，当前分数 {score}，需要优先优化。")
-    return _unique(diagnosis) or ["简历基础结构较完整，可以继续强化量化成果和岗位关键词。"]
+            diagnosis.append(f"{label_for_score(key)}当前可见证据偏少（{score} 分），建议对照原文核实。")
+    return _unique(diagnosis) or ["简历基础结构较完整，可以继续突出岗位相关的任务和成果。"]
 
 
 def build_suggestions(
@@ -64,30 +66,28 @@ def build_suggestions(
         suggestions.extend(_new_media_specific_suggestions(evidence))
     if evidence["weak_experience_lines"]:
         sample = _shorten(evidence["weak_experience_lines"][0], 34)
-        suggestions.append(f"把经历从职责描述改成成果描述。示例：原句“{sample}”可改为“负责/参与 X 工作，使用 Y 方法完成 Z，最终带来 N 项成果或提升 N%”。")
+        suggestions.append(f"从“{sample}”入手，写清本人任务、使用的方法和交付物。有真实验收记录或可核对数字时可一并注明。")
     elif scores["experience_match"] < 78:
-        suggestions.append("经历模块建议至少补充 2-3 条 STAR 表达：背景/任务、具体行动、量化结果，避免只写岗位职责。")
-    if evidence["metric_line_count"] < 2:
-        suggestions.append("补充量化指标：如阅读量、播放量、涨粉数、转化率、处理数据量、完成页面/接口数量、活动参与人数等。")
+        suggestions.append("优先写完整一段实训、实习或项目案例，交代任务、本人行动和实际交付结果。")
     if evidence["vague_lines"]:
         suggestions.append("替换“熟悉、良好、较强、很多”等泛化词，改成工具熟练度、作品数量、证书等级或实际产出。")
     if evidence["long_lines"]:
         suggestions.append("格式上把过长段落拆成项目符号，每条控制在一行半以内，并按“动作 + 方法 + 结果”排序。")
-    if match_result.get("target_source") == "generic":
-        suggestions.append("简历中未识别到明确求职意向，建议补充“求职意向/目标岗位”，否则岗位匹配只能按通用规则判断。")
+    if "job_match" not in scores:
+        suggestions.append("在分析页填写目标岗位或粘贴具体岗位要求，即可另行评估定向匹配。")
     if match_result.get("focus_suggestions"):
         suggestions.extend(f"围绕目标岗位强化：{item}。" for item in match_result["focus_suggestions"][:3])
     missing = match_result.get("missing_keywords") or []
     if missing:
         target_label = match_result.get("target_position") or "目标岗位"
-        suggestions.append(f"围绕{target_label}补充关键词：{'、'.join(missing[:8])}，并尽量放进项目或实习经历，而不是只堆在技能栏。")
-    if sections.get("skills") and scores["job_match"] < 70:
+        suggestions.append(f"核实是否有与{target_label}要求相关的真实经历：{'、'.join(missing[:8])}。如有，可在项目或实习中补充具体用法。")
+    if sections.get("skills") and scores.get("job_match", 100) < 70:
         suggestions.append("技能栏建议按“岗位相关技能 / 工具软件 / 证书荣誉”分组，把与目标岗位最相关的技能放在最前。")
     if sections.get("projects") and evidence["sample_metric_lines"]:
         suggestions.append(
             f"把已有量化亮点前置，例如「{_shorten(evidence['sample_metric_lines'][0], 40)}」这类句子适合放在项目第一条。"
         )
-    return _unique(suggestions)[:10] or ["当前简历基础较好，建议进一步围绕目标岗位强化关键词和量化成果。"]
+    return _unique(suggestions)[:10] or ["当前简历基础较好，可前置与目标岗位最相关的实践和成果。"]
 
 
 def build_structured_suggestions(
@@ -122,8 +122,8 @@ def build_structured_suggestions(
                 "problem": "经历描述缺少结果闭环",
                 "evidence": sample,
                 "impact": f"招聘方难以判断你在{target_label}相关任务中的实际贡献",
-                "direction": "按「背景/任务 → 行动 → 量化结果」重写",
-                "example": f"原句「{sample}」→「负责…，通过…方法，完成…，带来…%提升/…次转化」",
+                "direction": "按「任务 → 本人行动 → 实际结果」重写",
+                "example": f"原句「{sample}」→「负责【任务】，使用【工具或方法】，交付【真实成果】」。",
             }
         )
 
@@ -132,9 +132,9 @@ def build_structured_suggestions(
             {
                 "problem": f"缺少岗位关键词「{keyword}」",
                 "evidence": "JD 或岗位画像要求中出现，但简历正文未体现",
-                "impact": "语义匹配与 ATS 筛选通过率下降",
-                "direction": "把关键词写入项目/实习经历，而非只堆在技能栏",
-                "example": f"在项目描述中加入「使用 {keyword} 完成…，产出…」",
+                "impact": "仅凭当前简历无法确认该项岗位要求",
+                "direction": "核实是否有实际应用或学习经历",
+                "example": f"若确实使用过 {keyword}，写明在哪项任务中、如何使用以及完成了什么。",
             }
         )
 
@@ -146,23 +146,12 @@ def build_structured_suggestions(
                 "problem": f"已匹配关键词「{snippet.get('keyword', '')}」",
                 "evidence": snippet.get("text", ""),
                 "impact": "这是当前简历中与岗位要求最相关的证据之一",
-                "direction": "把此类证据前置到经历第一条，并补充量化结果",
+                "direction": "把此类证据前置，并写清交付物或验收结果",
                 "example": "在该段经历开头直接写出关键词与核心成果",
             }
         )
         if len(items) >= 6:
             break
-
-    if evidence.get("metric_line_count", 0) < 2:
-        items.append(
-            {
-                "problem": "量化成果偏少",
-                "evidence": f"仅识别到 {evidence.get('metric_line_count', 0)} 条带数字/比例的表述",
-                "impact": "同类候选人中亮点说服力不足",
-                "direction": "为每段核心经历至少补充 1 个可验证指标",
-                "example": "阅读量 10w+、转化率提升 15%、处理 2 万条数据、完播率 35%",
-            }
-        )
 
     for key, score in scores.items():
         if score < 60 and len(items) < 8:
@@ -170,7 +159,7 @@ def build_structured_suggestions(
             if key == "experience_match" and evidence.get("weak_experience_lines"):
                 weak_line = _shorten(evidence["weak_experience_lines"][0], 36)
             elif key == "highlight_strength":
-                weak_line = f"量化表达仅 {evidence.get('metric_line_count', 0)} 条"
+                weak_line = "当前经历中可识别的交付、验收或结果证据较少"
             elif key == "job_match" and match_result.get("missing_keywords"):
                 weak_line = f"缺少：{'、'.join(match_result['missing_keywords'][:3])}"
             items.append(
@@ -189,7 +178,7 @@ def build_structured_suggestions(
             "problem": "整体结构较完整",
             "evidence": "核心模块与岗位关键词已有一定覆盖",
             "impact": "可继续微调以提升投递竞争力",
-            "direction": "围绕目标岗位强化量化成果与关键词密度",
+            "direction": "前置与目标岗位相关的任务、方法及真实成果",
             "example": "上传新版本后可使用版本对比查看分数变化",
         }
     ]

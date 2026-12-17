@@ -33,6 +33,7 @@ from app.api.schemas import ApplyRecommendedJobRequest, BulkDeleteHistoryRequest
 from app.api.task_dispatch import dispatch_batch_task, dispatch_single_analysis
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.env import is_production_like
 from app.models.entities import AnalysisRecord, BatchTask, UploadedFile
 from app.services.storage import resolve_allowed_data_path, safe_download_filename, save_upload_bytes, validate_upload
 from app.tasks.celery_app import celery_enabled
@@ -94,7 +95,7 @@ def health(db: Session = Depends(get_db)) -> dict[str, Any]:
         "redis": redis_status,
         "worker": worker_status,
         "disk_free_mb": disk_free_mb,
-        "mode": "ai_first",
+        "mode": "local_evidence" if is_production_like() else "ai_first",
         "fallback": "offline_rules",
     }
 

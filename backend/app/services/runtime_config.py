@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
+from app.core.env import is_production_like
 
 AI_PROVIDER_OPTIONS = {"deepseek", "openai_compatible"}
 
@@ -23,6 +24,9 @@ def get_ai_runtime_config() -> dict[str, Any]:
     api_url = str(config["api_url"] if "api_url" in config else settings.deepseek_api_url).strip()
     model = str(config["model"] if "model" in config else settings.deepseek_model).strip()
     api_key = str(config["api_key"] if "api_key" in config else settings.deepseek_api_key).strip()
+    if is_production_like():
+        # 公开站点的上传内容未经过脱敏审核。
+        api_key = ""
     return {
         "provider": provider,
         "api_url": api_url,

@@ -60,11 +60,11 @@ watch(
       <div class="sidebar-inner">
         <div class="brand brand-block">
           <div class="brand-mark">
-            <img :src="brandLogo" alt="简析智评" />
+            <img :src="brandLogo" alt="" />
           </div>
           <div>
-            <h1>简析智评</h1>
-            <p>大学生简历诊断与求职成长平台</p>
+            <h1>职途智诊</h1>
+            <p>面向职业院校技能型岗位求职的AI简历诊断与精准就业指导平台</p>
           </div>
           <button type="button" class="sidebar-close" aria-label="关闭导航" @click="closeSidebar">
             <X :size="20" />
