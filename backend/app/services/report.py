@@ -110,11 +110,24 @@ def ensure_report_file(record: Any, fmt: str) -> Path:
     return path
 
 
-def generate_docx_report(path: Path, filename: str, result: dict[str, Any]) -> None:
+def _new_docx(title: str) -> Any:
     from docx import Document
+    from docx.oxml.ns import qn
+    from docx.shared import Inches, Pt
 
     doc = Document()
-    doc.core_properties.title = "职途智诊 · 简历评价报告"
+    doc.core_properties.title = title
+    section = doc.sections[0]
+    section.top_margin = section.bottom_margin = Inches(0.75)
+    for name in ("Normal", "Title", "Heading 1", "Heading 2", "List Bullet"):
+        style = doc.styles[name]
+        style.element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "Microsoft YaHei")
+    doc.styles["Normal"].paragraph_format.space_after = Pt(4)
+    return doc
+
+
+def generate_docx_report(path: Path, filename: str, result: dict[str, Any]) -> None:
+    doc = _new_docx("职途智诊 · 简历评价报告")
     doc.add_heading("简历评价报告", level=0)
     doc.add_paragraph(f"分析记录：#{result.get('record_id', '')} · v{result.get('version_no', 1)}")
     doc.add_paragraph(f"原始文件：{filename}")
@@ -534,7 +547,8 @@ def _add_rewrite_comparison_docx(doc: Any, preview: dict[str, Any]) -> None:
     if not rows:
         doc.add_paragraph("当前记录没有逐句改写项。")
         return
-    doc.add_paragraph("请按实际经历核对建议，并补全【待补充】内容后再投递。")
+    introduction = doc.add_paragraph("请按实际经历核对建议，并补全【待补充】内容后再投递。")
+    introduction.paragraph_format.keep_with_next = True
     table = doc.add_table(rows=1, cols=2)
     table.style = "Light Shading Accent 1"
     table.autofit = False
@@ -552,12 +566,9 @@ def _add_rewrite_comparison_docx(doc: Any, preview: dict[str, Any]) -> None:
 
 def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict[str, Any]) -> Path:
     """导出基于初稿的完整优化稿；若无 optimized_resume 则回退为逐条改写参考。"""
-    from docx import Document
-
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
     path = settings.reports_dir / f"rewrite_{record_id}.docx"
-    doc = Document()
-    doc.core_properties.title = "职途智诊 · 简历优化稿"
+    doc = _new_docx("职途智诊 · 简历优化稿")
     optimized = rewrite_preview.get("optimized_resume") if isinstance(rewrite_preview, dict) else None
     if isinstance(optimized, dict) and (optimized.get("sections") or optimized.get("document_text")):
         doc.add_heading(str(optimized.get("title") or "简历优化稿"), level=0)

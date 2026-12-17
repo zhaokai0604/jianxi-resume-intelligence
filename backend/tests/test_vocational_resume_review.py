@@ -42,8 +42,15 @@ def test_vocational_resume_without_numbers_scores_on_evidence_and_exports_compar
     ])
     monkeypatch.setenv("USE_SEMANTIC_MATCH", "true")
     monkeypatch.setenv("USE_SEMANTIC_MODEL", "false")
+    monkeypatch.setattr("app.services.analysis_pipeline.select_job_for_resume", lambda *args: {
+        "matched": True,
+        "target_position": "数字化运营",
+        "job_description": "自媒体策划",
+    })
     result = run_analysis_pipeline(resume, "数控加工操作员", "数控车床、机械识图、千分尺、尺寸检测", False)["result"]
     assert result["total_score"] >= 85
+    assert result["target_position"] == "数控加工操作员"
+    assert result["job_market_match"]["adopted_as_target"] is False
     assert result["match_result"]["match_backend"] == "rules_fallback"
     assert result["match_result"]["semantic"]["backend"].startswith("jieba_tf_cosine")
     assert result["weights_used"]["experience_match"] + result["weights_used"]["job_match"] == 0.70

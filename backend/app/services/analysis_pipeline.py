@@ -33,7 +33,7 @@ def resolve_job_inputs(target_position: str, job_description: str, profile: JobP
     description = job_description.strip()
     if profile:
         position = profile.target_position or position or profile.name
-        description = profile.requirement_summary or description or profile.description
+        description = description or profile.requirement_summary or profile.description
     return position, description
 
 
@@ -91,9 +91,14 @@ def run_analysis_pipeline(
     user_supplied_position = bool(str(target_position or "").strip())
     user_supplied_jd = bool(str(job_description or "").strip())
     user_supplied_target = user_supplied_position or user_supplied_jd
-    # 只有用户明确写了「目标岗位名」才允许采用岗位库标题；
-    # 空表单 / 仅粘贴 JD：绝不把推荐岗自动写成分析目标（避免被标成「手动输入」）。
-    adopt_market = bool(user_supplied_position and market_match.get("matched"))
+    # 岗位库只为同名岗位补充缺失的职位要求。相关岗位保留为推荐。
+    market_title = str(market_match.get("target_position") or "").strip()
+    adopt_market = bool(
+        user_supplied_position
+        and not user_supplied_jd
+        and market_match.get("matched")
+        and "".join(market_title.casefold().split()) == "".join(target_position.casefold().split())
+    )
     related_jobs = list(market_match.get("related_jobs") or [])[:5]
 
     if not user_supplied_position:
@@ -107,8 +112,7 @@ def run_analysis_pipeline(
             job_description = ""
 
     if adopt_market:
-        target_position = str(market_match.get("target_position") or target_position)
-        job_description = job_description or str(market_match.get("job_description") or "")
+        job_description = str(market_match.get("job_description") or "")
         market_match = {
             **market_match,
             "adopted_as_target": True,
@@ -116,22 +120,15 @@ def run_analysis_pipeline(
             "related_jobs": related_jobs,
         }
     else:
-        warning = str(market_match.get("quality_warning") or "").strip()
         if not user_supplied_target:
             warning = (
                 "未选择目标岗位：已按简历给出相似岗位推荐，未自动采用。"
                 "可在结果中点击推荐岗位，查看该岗专属评价。"
             )
-        elif user_supplied_jd and not user_supplied_position:
-            warning = (
-                (warning + " " if warning else "")
-                + "已按您粘贴的 JD 做匹配；未自动改写为目标库岗位名。"
-            ).strip()
-        elif not market_match.get("matched"):
-            warning = (
-                (warning + " " if warning else "")
-                + "岗位库未命中，仍按您填写的目标岗做通用匹配。"
-            ).strip()
+        elif user_supplied_jd:
+            warning = "本次采用您提供的岗位要求，相关岗位仅供参考。"
+        else:
+            warning = "岗位库暂无同名职位要求，本次保留您填写的岗位名称。"
         market_match = {
             "matched": False,
             "fallback_used": True,
