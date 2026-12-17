@@ -110,7 +110,7 @@ const platform = usePlatform()
       </article>
       <article class="journey-card">
         <span class="journey-step">04</span>
-        <strong>优化稿与面试训练</strong>
+        <strong>诊断建议与面试训练</strong>
         <p>依据材料补强表达，并生成模拟面试题。</p>
       </article>
       <article class="journey-card">
@@ -150,7 +150,7 @@ const platform = usePlatform()
           </div>
         </div>
         <div class="roadmap-list">
-          <div><strong>01</strong><span>学生端：诊断问题、给出修改建议与优化稿。</span></div>
+          <div><strong>01</strong><span>学生端：诊断问题、给出逐句修改建议。</span></div>
           <div><strong>02</strong><span>教师端：班级共性问题、均分与热门岗位洞察。</span></div>
           <div><strong>03</strong><span>学校侧：岗位需求与简历质量数据可沉淀、可复盘。</span></div>
           <div><strong>04</strong><span>分析可信度提示：证据不足时主动降置信，不盲目高分。</span></div>

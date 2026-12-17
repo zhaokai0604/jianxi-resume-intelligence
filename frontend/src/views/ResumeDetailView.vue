@@ -71,7 +71,6 @@ const analysisTrustLabel = computed(() => {
 const rewriteItems = computed(() => platform.result?.rewrite_preview?.items || [])
 const optimizedResume = computed(() => platform.result?.rewrite_preview?.optimized_resume || null)
 const optimizedDiffs = computed(() => optimizedResume.value?.diffs || [])
-const optimizedSections = computed(() => optimizedResume.value?.sections || {})
 const hasOptimizedDraft = computed(
   () => Boolean(optimizedResume.value?.document_text || optimizedDiffs.value.length || rewriteItems.value.length),
 )
@@ -213,7 +212,7 @@ const tabs = computed(() => {
     { id: 'overview', label: '概览', icon: BarChart3 },
     {
       id: 'diagnosis',
-      label: '诊断与优化稿',
+      label: '诊断与建议',
       icon: Stethoscope,
       count:
         (r.structured_suggestions?.length || 0) +
@@ -379,7 +378,7 @@ onBeforeUnmount(() => {
           target="_blank"
           rel="noopener noreferrer"
         >
-          <Download :size="16" />下载优化稿
+          <Download :size="16" />下载诊断报告与建议
         </a>
       </div>
     </section>
@@ -574,7 +573,7 @@ onBeforeUnmount(() => {
         <div class="diagnosis-flow">
           <span>1. 看问题</span>
           <ArrowRight :size="14" />
-          <span>2. 对照初稿 / 优化稿</span>
+          <span>2. 查看诊断与修改建议</span>
           <ArrowRight :size="14" />
           <span>3. 复制或下载成稿</span>
         </div>
@@ -637,9 +636,9 @@ onBeforeUnmount(() => {
       <section v-if="hasOptimizedDraft" class="panel rewrite-panel optimized-draft-panel">
         <div class="panel-heading rewrite-panel-heading">
           <div>
-            <h3><Wand2 :size="18" /> 初稿 → 优化稿</h3>
+            <h3><Wand2 :size="18" /> 诊断报告与建议</h3>
             <span class="panel-subtitle">
-              {{ optimizedResume?.summary || platform.result.rewrite_preview?.summary }}
+              查看原句、修改建议及实习实践中可核实的量化补充方向。
             </span>
             <div class="rewrite-meta-pills">
               <span v-if="platform.result.rewrite_preview?.mode" class="subtle-pill">
@@ -658,7 +657,7 @@ onBeforeUnmount(() => {
               target="_blank"
               rel="noopener noreferrer"
             >
-              <Download :size="16" />下载完整优化稿
+              <Download :size="16" />下载诊断报告与建议
             </a>
             <button
               v-if="platform.enhancedAnalysisEnabled"
@@ -671,17 +670,8 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <section v-if="Object.keys(optimizedSections).length" class="optimized-full-doc">
-          <h4>优化稿正文</h4>
-          <div class="optimized-full-body">
-            <div v-for="(lines, key) in optimizedSections" :key="key" class="optimized-section-block">
-              <h4>{{ platform.sectionLabel(key) || key }}</h4>
-              <p v-for="(line, lineIndex) in lines" :key="`${key}-${lineIndex}`">{{ line }}</p>
-            </div>
-          </div>
-        </section>
         <div v-if="draftCompareItems.length" class="table-scroll">
-          <h4>优化前后对照</h4>
+          <h4>修改建议对照</h4>
           <table class="rewrite-comparison-table">
             <thead><tr><th>修改前的语句</th><th>修改后的建议</th></tr></thead>
             <tbody>
@@ -698,15 +688,15 @@ onBeforeUnmount(() => {
       </section>
       <section v-else class="panel rewrite-empty-panel">
         <div class="panel-heading">
-          <h3><Wand2 :size="18" /> 初稿 → 优化稿</h3>
+          <h3><Wand2 :size="18" /> 诊断报告与建议</h3>
         </div>
-        <p class="table-empty">当前记录还没有优化稿，可以根据原文生成改写建议。</p>
+        <p class="table-empty">当前记录还没有诊断建议，可以根据原文生成建议。</p>
         <button
           class="secondary-action"
           :disabled="platform.rewritePreviewLoading"
           @click="platform.refreshRewritePreviewForRecord(platform.enhancedAnalysisEnabled)"
         >
-          <Sparkles :size="16" />{{ platform.rewritePreviewLoading ? '生成中…' : '生成优化稿' }}
+          <Sparkles :size="16" />{{ platform.rewritePreviewLoading ? '生成中…' : '生成诊断建议' }}
         </button>
       </section>
     </section>
@@ -914,7 +904,7 @@ onBeforeUnmount(() => {
       <section class="panel">
         <div class="panel-heading">
           <h3>报告与原文件</h3>
-          <span class="panel-subtitle">原简历保留原始内容；评价报告记录本次分析；优化稿仅供修改参考</span>
+          <span class="panel-subtitle">原简历保留原始内容；评价报告记录本次分析；诊断建议供修改参考</span>
         </div>
         <div class="download-actions">
           <a v-if="platform.resolvedSourceResumeUrl(platform.result)" :href="platform.resolvedSourceResumeUrl(platform.result)" target="_blank" rel="noopener noreferrer">
@@ -927,7 +917,7 @@ onBeforeUnmount(() => {
             <Download :size="16" />下载 PDF 报告
           </a>
           <a v-if="hasOptimizedDraft" :href="rewriteReportUrl(platform.result.record_id)" target="_blank" rel="noopener noreferrer">
-            <Download :size="16" />下载优化稿
+            <Download :size="16" />下载诊断报告与建议
           </a>
         </div>
       </section>

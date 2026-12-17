@@ -244,7 +244,7 @@ def run_analysis_pipeline(
                 },
             )
 
-    emit("step", {"step": "optimize", "message": "正在生成基于初稿的优化稿…"})
+    emit("step", {"step": "optimize", "message": "正在生成诊断报告与修改建议…"})
     rewrite_preview = build_rewrite_preview(sections, match_result, evidence, resolved_target)
     skill_graph = build_skill_graph_hints(
         str(parsed.get("raw_text") or ""),

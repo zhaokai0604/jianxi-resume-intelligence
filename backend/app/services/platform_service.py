@@ -1510,12 +1510,12 @@ def download_rewrite_report_file(record_id: int, request: Request, db: Session) 
     if not record or not record_owned_by_actor(record, actor):
         raise HTTPException(status_code=404, detail="记录不存在。")
     if record.status != "success":
-        raise HTTPException(status_code=400, detail="分析未完成，暂无法导出优化稿。")
+        raise HTTPException(status_code=400, detail="分析未完成，暂无法导出诊断报告与建议。")
     sections = loads(record.sections_json, {})
     preview = sections.get("_rewrite_preview") if isinstance(sections, dict) else {}
     has_optimized = isinstance(preview, dict) and isinstance(preview.get("optimized_resume"), dict)
     if not isinstance(preview, dict) or (not preview.get("items") and not has_optimized):
-        raise HTTPException(status_code=400, detail="当前记录没有可用的优化稿。")
+        raise HTTPException(status_code=400, detail="当前记录没有可用的诊断建议。")
     from app.services.optimized_resume import attach_optimized_resume
 
     source_sections = {

@@ -69,15 +69,15 @@ def _experience_detail_prompt(line: str, section: str) -> str:
     if section not in {"internship", "projects", "campus", "others"}:
         return ""
     if re.search(r"数据清洗|统计分析|数据处理|数据可视化", line):
-        return "如有记录，可补充实际处理的数据类型、清洗规则或图表用途。"
+        return "如有记录，可补充处理的数据条数、采用的清洗规则或产出图表数量，并说明图表用途。"
     if re.search(r"测试|检查|反馈问题", line):
-        return "如有记录，可补充测试用例、发现的具体问题及反馈后的处理情况。"
+        return "如有记录，可补充测试用例数、覆盖的功能模块数、发现的问题数及实际处理情况。"
     if re.search(r"学习委员|学习管理", line):
-        return "可补充实际承担的学习事务及组织方式，例如资料收集或作业沟通，按事实选写。"
+        return "可按实际记录补充服务的班级人数、组织学习活动次数或资料整理份数，并说明本人负责的工作。"
     if re.search(r"技能竞赛|志愿服务", line):
-        return "可分别补充竞赛项目、本人分工，以及志愿服务的具体工作。"
+        return "可分别补充竞赛项目与本人分工、志愿服务时长或服务人次，数字须有记录支持。"
     if re.search(r"项目|实训|实习|协助|参与|负责", line) and len(line) < 45:
-        return "可补充本人具体承担的任务、采用的方法和实际交付物。"
+        return "可补充本人承担的任务、完成的交付物数量或实际耗时，有记录时再填写。"
     return ""
 
 

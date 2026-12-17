@@ -23,7 +23,7 @@ def report_download_name(filename: str, record_id: int, fmt: str, version_no: in
 
 
 def rewrite_download_name(filename: str, record_id: int, version_no: int = 1) -> str:
-    return f"职途智诊_{export_stem(filename)}_v{int(version_no or 1)}_优化稿_{record_id}.docx"
+    return f"职途智诊_{export_stem(filename)}_v{int(version_no or 1)}_诊断报告与建议_{record_id}.docx"
 
 
 def generate_reports(
@@ -571,103 +571,18 @@ def _add_rewrite_comparison_docx(doc: Any, preview: dict[str, Any]) -> None:
 
 
 def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict[str, Any]) -> Path:
-    """导出基于初稿的完整优化稿；若无 optimized_resume 则回退为逐条改写参考。"""
+    """导出诊断建议及逐句对照，不生成完整简历正文。"""
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
     path = settings.reports_dir / f"rewrite_{record_id}.docx"
-    doc = _new_docx("职途智诊 · 简历优化稿")
-    optimized = rewrite_preview.get("optimized_resume") if isinstance(rewrite_preview, dict) else None
-    if isinstance(optimized, dict) and (optimized.get("sections") or optimized.get("document_text")):
-        from docx.oxml import OxmlElement
-        from docx.oxml.ns import qn
-        from docx.shared import Inches, Pt, RGBColor
-
-        section = doc.sections[0]
-        section.left_margin = section.right_margin = Inches(0.85)
-        normal = doc.styles["Normal"]
-        normal.font.size = Pt(11)
-        normal.font.color.rgb = RGBColor.from_string("253247")
-        normal.paragraph_format.line_spacing = 1.25
-        title = doc.styles["Title"]
-        title.font.size = Pt(24)
-        title.font.color.rgb = RGBColor.from_string("17365D")
-        heading = doc.styles["Heading 1"]
-        heading.font.size = Pt(14)
-        heading.font.color.rgb = RGBColor.from_string("245782")
-        heading.paragraph_format.space_before = Pt(12)
-        heading.paragraph_format.space_after = Pt(5)
-        heading.paragraph_format.keep_with_next = True
-        sections = optimized.get("sections") if isinstance(optimized.get("sections"), dict) else {}
-        basic_info = sections.get("basic_info") or []
-        name = ""
-        contact_lines = []
-        for line in basic_info:
-            value = str(line).strip()
-            named = re.fullmatch(r"(?:姓名|姓名栏)\s*[:：]\s*(.{2,8})", value)
-            if named:
-                name = named.group(1)
-            else:
-                contact_lines.append(value)
-        doc.add_heading(name or "求职简历", level=0)
-        if contact_lines:
-            doc.add_paragraph("  ｜  ".join(contact_lines))
-        target = optimized.get("target_position") or rewrite_preview.get("target_position") or ""
-        if target and target != "目标岗位":
-            paragraph = doc.add_paragraph()
-            paragraph.add_run("求职意向  ").bold = True
-            paragraph.add_run(str(target))
-
-        section_labels = {
-            "basic_info": "基本信息",
-            "education": "教育经历",
-            "internship": "实习经历",
-            "projects": "项目经历",
-            "campus": "校园实践",
-            "skills": "技能特长",
-            "awards": "荣誉奖项",
-            "summary": "自我评价/求职意向",
-            "others": "其他",
-        }
-        ordered = [
-            "skills",
-            "internship",
-            "projects",
-            "campus",
-            "education",
-            "awards",
-            "summary",
-            "others",
-        ]
-        for key in ordered:
-            lines = sections.get(key) or []
-            if not lines:
-                continue
-            doc.add_heading(section_labels.get(key, key), level=1)
-            border = OxmlElement("w:pBdr")
-            bottom = OxmlElement("w:bottom")
-            for attribute, value in (("val", "single"), ("sz", "6"), ("space", "3"), ("color", "B7C9DA")):
-                bottom.set(qn(f"w:{attribute}"), value)
-            border.append(bottom)
-            doc.paragraphs[-1]._p.get_or_add_pPr().append(border)
-            for line in lines:
-                style = "List Bullet" if key in {"internship", "projects", "campus"} else None
-                doc.add_paragraph(str(line), style=style)
-        for key, lines in sections.items():
-            if key in ordered or key == "basic_info" or not lines:
-                continue
-            doc.add_heading(section_labels.get(key, key), level=1)
-            for line in lines:
-                doc.add_paragraph(str(line))
-
-        doc.add_page_break()
-        _add_rewrite_comparison_docx(doc, rewrite_preview)
-        doc.save(path)
-        return path
-
-    doc.add_heading("简历优化表达参考", level=0)
+    doc = _new_docx("职途智诊 · 诊断报告与建议")
+    doc.add_heading("诊断报告与建议", level=0)
     doc.add_paragraph(f"来源文件：{filename}")
     doc.add_paragraph(f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    doc.add_paragraph(rewrite_preview.get("summary", ""))
-    doc.add_paragraph(f"目标岗位：{rewrite_preview.get('target_position', '')}")
+    target = rewrite_preview.get("target_position") or ""
+    if target and target != "目标岗位":
+        doc.add_paragraph(f"目标岗位：{target}")
+    doc.add_heading("实习与实践量化建议", level=1)
+    doc.add_paragraph("根据真实记录补充任务数量、覆盖范围、耗时、质量变化或交付物。例如测试用例数、处理的数据量、完成的报告份数。没有可靠记录时可写明具体任务和方法，无须编造数字。")
     _add_rewrite_comparison_docx(doc, rewrite_preview)
     doc.save(path)
     return path

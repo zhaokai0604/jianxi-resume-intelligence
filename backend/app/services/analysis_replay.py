@@ -101,7 +101,7 @@ def iter_replay_events(
     yield _event(
         "done",
         {
-            "message": "🟢 分析完成，已生成基于初稿的优化稿",
+            "message": "🟢 分析完成，已生成诊断报告与建议",
             "total_score": record_payload.get("total_score"),
             "change_count": optimized.get("change_count", 0),
             "record_id": record_payload.get("record_id"),

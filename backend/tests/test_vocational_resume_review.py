@@ -67,6 +67,12 @@ def test_vocational_resume_without_numbers_scores_on_evidence_and_exports_compar
     generate_docx_report(report_path, resume.name, result)
     monkeypatch.setattr("app.services.report.settings", SimpleNamespace(reports_dir=tmp_path))
     rewrite_path = generate_rewrite_report(1, resume.name, result["rewrite_preview"])
+    advice_doc = Document(rewrite_path)
+    advice_text = "\n".join(p.text for p in advice_doc.paragraphs)
+    assert "诊断报告与建议" in advice_text
+    assert "实习与实践量化建议" in advice_text
+    assert "优化稿正文" not in advice_text
+    assert "沟通能力很强" not in advice_text
     for path in (report_path, rewrite_path):
         comparison = Document(path).tables[-1]
         assert [cell.text for cell in comparison.rows[0].cells] == ["修改前的语句", "修改后的建议"]
