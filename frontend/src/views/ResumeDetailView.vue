@@ -660,7 +660,7 @@ onBeforeUnmount(() => {
               <Download :size="16" />下载诊断报告与建议
             </a>
             <button
-              v-if="platform.enhancedAnalysisEnabled"
+              v-if="platform.enhancedAnalysisEnabled && !['production', 'prod'].includes(platform.healthStatus?.environment)"
               class="secondary-action"
               :disabled="platform.rewritePreviewLoading"
               @click="platform.refreshRewritePreviewForRecord(true)"

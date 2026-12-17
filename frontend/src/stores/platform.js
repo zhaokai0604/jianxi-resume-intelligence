@@ -295,7 +295,7 @@ function createPlatformStore(router, route) {
     return subtitles[activeTab.value] || ''
   })
 
-  const enhancedAnalysisEnabled = computed(() => enableAi.value && !['production', 'prod'].includes(healthStatus.value?.environment))
+  const enhancedAnalysisEnabled = computed(() => enableAi.value && Boolean(healthStatus.value?.external_ai_available))
   const modeLabel = computed(() => (enhancedAnalysisEnabled.value ? '增强分析' : '规则分析'))
   const historyCount = computed(() => history.value.length)
   const taskCount = computed(() => tasks.value.length)

@@ -581,6 +581,11 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
     target = rewrite_preview.get("target_position") or ""
     if target and target != "目标岗位":
         doc.add_paragraph(f"目标岗位：{target}")
+    external_suggestions = rewrite_preview.get("external_suggestions") or []
+    if external_suggestions:
+        doc.add_heading("AI 补充建议", level=1)
+        for suggestion in external_suggestions:
+            doc.add_paragraph(str(suggestion), style="List Bullet")
     optimized = rewrite_preview.get("optimized_resume") or {}
     guidance = optimized.get("vocational_guidance") or []
     if guidance:

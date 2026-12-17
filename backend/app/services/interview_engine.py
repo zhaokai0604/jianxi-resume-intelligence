@@ -372,6 +372,12 @@ def enhance_interview_prep_with_ai(
     exclude_questions: list[str] | None = None,
     raise_on_failure: bool = False,
 ) -> dict[str, Any] | None:
+    from app.core.env import is_production_like
+
+    if is_production_like():
+        if raise_on_failure:
+            raise RuntimeError("生产环境面试训练使用本地题库。")
+        return None
     ai_config = get_ai_runtime_config()
     if not ai_config["api_key"]:
         if raise_on_failure:

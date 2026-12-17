@@ -115,10 +115,11 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 管理员账号；密码不少于 12 位且不得使用示例值。 |
 | `ALLOW_REGISTER` | 公网部署建议设为 `false`。 |
 | `SESSION_COOKIE_SECURE` | HTTPS 部署必须设为 `true`。 |
-| `DEEPSEEK_API_KEY` | 可选外部 AI；留空时走本地回退。 |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_URL` / `DEEPSEEK_MODEL` | 外部兼容接口密钥、完整聊天接口地址及模型名。变量名沿用历史配置。 |
+| `EXTERNAL_AI_ENABLED` | 生产环境外部建议开关，默认关闭。 |
 | `USE_CELERY` / `REDIS_URL` | 可选异步任务能力。 |
 
-生产环境（`APP_ENV=production`）使用本地简历诊断与改写。开发环境的外部 AI 功能仅用于合成或完成脱敏审核的资料。
+生产环境开启外部建议时，仅允许阿里云百炼北京兼容接口。仅发送固定技能词、栏目存在标志和解析质量分类，简历原文、联系方式与岗位输入留在本地。外部模型补充建议，本地评分和逐句对照保持不变。面试题与逐句改写在生产环境使用本地逻辑。开发环境的外部 AI 功能仅用于合成或完成脱敏审核的资料。
 
 ## 开发与质量验证
 

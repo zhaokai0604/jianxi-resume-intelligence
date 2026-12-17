@@ -327,6 +327,12 @@ def enhance_rewrite_with_ai(
     *,
     raise_on_failure: bool = False,
 ) -> dict[str, Any] | None:
+    from app.core.env import is_production_like
+
+    if is_production_like():
+        if raise_on_failure:
+            raise RuntimeError("生产环境仅使用脱敏分类证据生成诊断建议。")
+        return None
     import json
 
     from app.services.ai_http import post_ai_json

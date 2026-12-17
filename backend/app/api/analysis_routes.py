@@ -87,6 +87,8 @@ def health(db: Session = Depends(get_db)) -> dict[str, Any]:
     except OSError:
         disk_free_mb = None
 
+    from app.services.runtime_config import get_ai_runtime_config
+
     return {
         "status": overall,
         "version": settings.app_version,
@@ -96,6 +98,7 @@ def health(db: Session = Depends(get_db)) -> dict[str, Any]:
         "worker": worker_status,
         "disk_free_mb": disk_free_mb,
         "mode": "local_evidence" if is_production_like() else "ai_first",
+        "external_ai_available": get_ai_runtime_config()["api_key_configured"],
         "fallback": "offline_rules",
     }
 

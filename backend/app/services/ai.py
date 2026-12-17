@@ -5,6 +5,42 @@ from typing import Any
 from app.services.ai_http import post_ai_json
 from app.services.runtime_config import get_ai_runtime_config
 from app.services.suggestion_engine import build_structured_suggestions
+from app.core.env import is_production_like
+
+
+def _enhance_production_with_evidence(result: dict[str, Any], config: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    from app.services.external_evidence import build_external_evidence
+
+    evidence = build_external_evidence(result)
+    prompt = (
+        "你是职业院校就业指导老师。根据以下分类统计给出实习实训、项目经历、技能证书与岗位技能应用的建议。"
+        "只输出 JSON 对象，包含 suggestions 字符串数组，最多四条。"
+        "技能词命中不代表掌握或具备独立操作能力。未识别到的经历只作条件性建议。"
+        "不编造数字、证书名称或认证等级，不断言学生具备某项能力。"
+        "建议核实真实任务、本人分工与交付物；证书仅建议核对实际取得且与岗位相关的资质。\n"
+        + json.dumps(evidence, ensure_ascii=False)
+    )
+    try:
+        response = post_ai_json(
+            config["api_url"],
+            headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
+            payload={"model": config["model"], "messages": [{"role": "user", "content": prompt}],
+                     "response_format": {"type": "json_object"}, "temperature": 0.3, "max_tokens": 600},
+            timeout=35, attempts=1,
+        )
+        content = response.json()["choices"][0]["message"]["content"]
+        incoming = _parse_deepseek_json(content).get("suggestions")
+        if not isinstance(incoming, list) or not all(isinstance(item, str) for item in incoming):
+            raise ValueError("invalid response")
+        suggestions = [item.strip()[:300] for item in incoming[:4] if item.strip()]
+        result["suggestions"] = _merge_unique_strings(result.get("suggestions") or [], suggestions, limit=16)
+        preview = dict(result.get("rewrite_preview") or {})
+        preview["external_suggestions"] = suggestions
+        result["rewrite_preview"] = preview
+        return result, "deepseek"
+    except Exception:
+        result["ai_fallback_reason"] = "外部 AI 调用失败，已保留本地诊断建议。"
+        return result, "offline_fallback"
 
 
 def enhance_with_deepseek(result: dict[str, Any], resume_text: str, enable_ai: bool) -> tuple[dict[str, Any], str]:
@@ -17,6 +53,8 @@ def enhance_with_deepseek(result: dict[str, Any], resume_text: str, enable_ai: b
     if not ai_config["api_key"]:
         result["ai_fallback_reason"] = "未配置 DEEPSEEK_API_KEY，已自动使用规则诊断与规则改写。"
         return result, "offline_fallback"
+    if is_production_like():
+        return _enhance_production_with_evidence(result, ai_config)
 
     target_position = (result.get("target_position") or "").strip()
     target_source = result.get("target_position_source", "generic")

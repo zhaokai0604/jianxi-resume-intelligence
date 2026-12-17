@@ -39,8 +39,13 @@ def resolve_job_inputs(target_position: str, job_description: str, profile: JobP
 
 def resolve_effective_ai(enable_ai: bool, parse_quality: str, batch_file_count: int = 1) -> tuple[bool, str | None]:
     """Return whether a background AI enhancement request should be attempted."""
-    if not enable_ai or is_production_like():
+    if not enable_ai:
         return False, None
+    if is_production_like():
+        from app.services.runtime_config import get_ai_runtime_config
+
+        if not get_ai_runtime_config()["api_key_configured"]:
+            return False, None
     if parse_quality == "low":
         return False, "正文提取不足，已跳过 AI 增强；请改用可选中文本的 DOCX 或文字版 PDF。"
     if batch_file_count > 8:
