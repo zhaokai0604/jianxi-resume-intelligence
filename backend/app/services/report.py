@@ -541,7 +541,11 @@ def _add_rewrite_comparison_docx(doc: Any, preview: dict[str, Any]) -> None:
         optimized = {}
     diffs = optimized.get("diffs", []) if optimized else preview.get("items") or []
     rows = [
-        (str(item.get("original") or "（原稿无对应语句）"), str(item.get("optimized") or item.get("suggested")))
+        (
+            str(item.get("original") or "（原稿无对应语句）"),
+            str(item.get("optimized") or item.get("suggested"))
+            + ("\n" + str(item["advice"]) if item.get("advice") else ""),
+        )
         for item in diffs
         if isinstance(item, dict) and (item.get("optimized") or item.get("suggested"))
     ]

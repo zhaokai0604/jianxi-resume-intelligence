@@ -3,6 +3,26 @@ from app.services.score_engine import build_evidence, score_resume
 from app.services.skill_graph import build_skill_graph_hints, load_skill_graph
 
 
+def test_comparison_excludes_cosmetic_edits_and_adds_specific_detail_questions():
+    result = build_optimized_resume(
+        {
+            "projects": [
+                "• 使用Python和MySQL完成数据处理，参与数据清洗和统计分析。",
+                "• 对登录、商品发布、订单管理等功能进行检查，发现问题后反馈给组员。",
+            ],
+            "skills": ["• 熟悉Python基础语法，能够编写简单程序。"],
+            "awards": ["• 获校级优秀学生干部荣誉，取得计算机一级证书。"],
+        },
+        [{"original": "熟悉Python基础语法，能够编写简单程序。", "suggested": "熟悉Python基础语法，能够编写简单程序。"}],
+    )
+    assert result["sections"]["projects"][0] == "参与数据清洗和统计分析，使用Python和MySQL完成数据处理。"
+    assert "反馈给小组成员" in result["sections"]["projects"][1]
+    assert result["sections"]["skills"] == ["Python基础语法：可编写简单程序。"]
+    assert result["sections"]["awards"] == ["校级优秀学生干部；计算机一级证书。"]
+    assert any("清洗规则" in item.get("advice", "") for item in result["diffs"])
+    assert any("测试用例" in item.get("advice", "") for item in result["diffs"])
+
+
 def test_optimized_resume_omits_academic_details_and_keeps_practical_facts():
     result = build_optimized_resume(
         {
@@ -59,7 +79,7 @@ def test_build_optimized_resume_replaces_lines():
             }
         ],
     )
-    assert optimized["sections"]["projects"] == ["参与数据分析项目，负责数据清洗"]
+    assert optimized["sections"]["projects"] == ["在数据分析项目中负责数据清洗"]
     assert not optimized["sections"].get("skills") == ["数据分析"]
     assert "数据分析师" in optimized["document_text"]
     assert any("数据清洗" in line for line in optimized["sections"]["projects"])

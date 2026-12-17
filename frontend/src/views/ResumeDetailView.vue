@@ -687,7 +687,10 @@ onBeforeUnmount(() => {
             <tbody>
               <tr v-for="(item, index) in draftCompareItems" :key="index">
                 <td>{{ item.original || '原稿无对应语句' }}</td>
-                <td>{{ item.optimized || item.suggested }}</td>
+                <td>
+                  {{ item.optimized || item.suggested }}
+                  <div v-if="item.advice" class="muted">{{ item.advice }}</div>
+                </td>
               </tr>
             </tbody>
           </table>

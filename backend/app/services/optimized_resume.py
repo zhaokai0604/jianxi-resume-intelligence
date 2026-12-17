@@ -29,6 +29,66 @@ _GENERIC_SUMMARY = re.compile(r"沟通能力很强|工作态度良好|性格开�
 _ADVICE_TEXT = re.compile(r"待补充|建议|可补充|请填写|实际场景|勿编造|__|问题定义→|覆盖岗位关键词")
 
 
+def _polish_fact_sentence(line: str, section: str) -> str:
+    """按已有事实调整表达顺序和技能层级，不补造职责、工具或结果。"""
+    text = line.strip().rstrip("。；; ")
+    if section in {"internship", "projects", "campus", "others"}:
+        text = re.sub(r"^(?:本人|我)(?=负责|参与|协助|使用|完成|担任)", "", text)
+        text = re.sub(r"^(负责|参与|协助|完成)了", r"\1", text)
+        patterns = (
+            (r"^使用(.+?)完成(.+?)[，,]参与(.+)$", r"参与\3，使用\1完成\2"),
+            (r"^参与(.+?)开发[，,]负责(.+)$", r"在\1开发过程中承担\2工作"),
+            (r"^参与(.+?)[，,]负责(.+)$", r"在\1中负责\2"),
+            (r"^对(.+?)进行检查[，,]发现问题后反馈给组员$", r"检查\1，将发现的问题反馈给小组成员"),
+            (r"^协助小组完成(.+)$", r"与小组协作完成\1"),
+            (r"^担任(.+?)[，,]协助老师开展(.+?)工作$", r"\1，配合教师开展\2工作"),
+            (r"^参加(.+?)及(.+)$", r"参与\1与\2"),
+        )
+        for pattern, replacement in patterns:
+            if re.search(pattern, text):
+                text = re.sub(pattern, replacement, text)
+                break
+    elif section == "skills":
+        patterns = (
+            (r"^熟悉(.+?)基础语法[，,]能够(.+)$", r"\1基础语法：可\2"),
+            (r"^熟悉(.+?)数据库[，,]掌握(.+)$", r"\1 数据库：掌握\2"),
+            (r"^了解(.+?常用命令)[，,]接触过(.+?)等工具$", r"\1：了解；\2：有接触经验"),
+            (r"^了解(.+?)基本流程[，,]能够进行(.+)$", r"\1：了解基本流程，可进行\2"),
+        )
+        for pattern, replacement in patterns:
+            if re.search(pattern, text):
+                text = re.sub(pattern, replacement, text)
+                break
+    elif section == "awards":
+        text = re.sub(r"^获(.+?)(?:荣誉|称号)[，,]取得(.+?)$", r"\1；\2", text)
+    return text + ("。" if text and line.rstrip().endswith("。") else "")
+
+
+def _experience_detail_prompt(line: str, section: str) -> str:
+    """只为经历中的信息缺口提供核实问题，供文末对照表使用。"""
+    if section not in {"internship", "projects", "campus", "others"}:
+        return ""
+    if re.search(r"数据清洗|统计分析|数据处理|数据可视化", line):
+        return "如有记录，可补充实际处理的数据类型、清洗规则或图表用途。"
+    if re.search(r"测试|检查|反馈问题", line):
+        return "如有记录，可补充测试用例、发现的具体问题及反馈后的处理情况。"
+    if re.search(r"学习委员|学习管理", line):
+        return "可补充实际承担的学习事务及组织方式，例如资料收集或作业沟通，按事实选写。"
+    if re.search(r"技能竞赛|志愿服务", line):
+        return "可分别补充竞赛项目、本人分工，以及志愿服务的具体工作。"
+    if re.search(r"项目|实训|实习|协助|参与|负责", line) and len(line) < 45:
+        return "可补充本人具体承担的任务、采用的方法和实际交付物。"
+    return ""
+
+
+def _meaningful_change(original: str, proposed: str) -> bool:
+    """忽略项目符号、空格和标点，避免把排版变化列为语句改写。"""
+    def content(value: str) -> str:
+        return re.sub(r"[\s\W_]+", "", value, flags=re.UNICODE).casefold()
+
+    return bool(content(proposed)) and content(original) != content(proposed)
+
+
 def _resume_sentence(line: str, section: str) -> str:
     """整理已有事实，保留任务、工具和结果的原始含义。"""
     line = re.sub(r"^[\s•●▪\-]+", "", str(line)).strip()
@@ -93,10 +153,12 @@ def build_optimized_resume(
                         "change_type": "remove",
                     })
                 continue
-            suggested = replacements.get(normalized, cleaned)
-            if key not in {"internship", "projects", "campus", "summary"}:
-                suggested = cleaned
-            if suggested != normalized:
+            polished = _polish_fact_sentence(cleaned, key)
+            suggested = polished if _meaningful_change(normalized, polished) else replacements.get(normalized, polished)
+            if not _meaningful_change(normalized, suggested):
+                suggested = polished
+            advice = _experience_detail_prompt(normalized, key)
+            if _meaningful_change(normalized, suggested):
                 new_lines.append(suggested)
                 diffs.append(
                     {
@@ -105,10 +167,20 @@ def build_optimized_resume(
                         "original": normalized,
                         "optimized": suggested,
                         "change_type": "rewrite",
+                        "advice": advice,
                     }
                 )
             else:
-                new_lines.append(cleaned)
+                new_lines.append(polished)
+                if advice:
+                    diffs.append({
+                        "section": _SECTION_LABELS.get(key, key),
+                        "section_key": key,
+                        "original": normalized,
+                        "optimized": "原句可保留",
+                        "change_type": "detail",
+                        "advice": advice,
+                    })
         optimized[key] = new_lines
 
     ordered_keys = [
@@ -141,15 +213,16 @@ def build_optimized_resume(
         document_lines.extend(lines)
         document_lines.append("")
 
+    rewrite_count = sum(item["change_type"] != "detail" for item in diffs)
     return {
         "title": f"{target_position or '简历'}优化稿" if target_position else "简历优化稿",
         "target_position": target_position,
-        "summary": f"已整理简历正文，共 {len(diffs)} 处语句调整。逐句改动见文末对照表。",
+        "summary": f"已整理简历正文，共 {rewrite_count} 处语句调整。改写及待核实的信息见文末对照表。",
         "mode": mode,
         "sections": optimized,
         "document_text": "\n".join(document_lines).strip(),
         "diffs": diffs,
-        "change_count": len(diffs),
+        "change_count": rewrite_count,
     }
 
 
