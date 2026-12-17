@@ -363,6 +363,81 @@ def _collect_lines(sections: dict[str, list[str]], keys: tuple[str, ...]) -> lis
     return lines
 
 
+def _enhance_production_interview(
+    base: dict[str, Any],
+    sections: dict[str, list[str]],
+    exclude_questions: list[str] | None,
+) -> dict[str, Any] | None:
+    """本地题库保留原题，外部模型仅依据固定词表补充问题。"""
+    from app.services.external_evidence import build_external_evidence
+
+    config = get_ai_runtime_config()
+    if not config["api_key"]:
+        return None
+    evidence = build_external_evidence({"sections": sections})
+    prompt = (
+        "你是职业院校面试指导老师。根据固定技能词和栏目统计生成面试练习题。"
+        "涵盖开场与自我介绍、项目与经历、岗位匹配、行为面试、专业能力。"
+        "问题应要求学生描述真实任务、操作步骤或协作过程，不假定学生已掌握某技能。"
+        "不编造经历、证书或数字。每类恰好一题，共五题。问题不超过50字，"
+        "答题提示不超过35字，考察点不超过12字。提示中不写虚构的回答案例。"
+        '只返回 JSON，格式为 {"categories":[{"name":"专业能力","questions":'
+        '[{"question":"问题","tip":"提示","focus":"考察点"}]}]}。\n'
+        + json.dumps(evidence, ensure_ascii=False)
+    )
+    try:
+        response = post_ai_json(
+            config["api_url"],
+            headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
+            payload={"model": config["model"], "messages": [{"role": "user", "content": prompt}],
+                     "response_format": {"type": "json_object"}, "temperature": 0.5, "max_tokens": 900},
+            timeout=45, attempts=1,
+        )
+        content = response.json()["choices"][0]["message"]["content"]
+        incoming = json.loads(content).get("categories")
+        if not isinstance(incoming, list):
+            return None
+        categories = [
+            {**category, "questions": [dict(q, source="local") for q in category.get("questions", []) if isinstance(q, dict)]}
+            for category in base.get("categories", []) if isinstance(category, dict)
+        ]
+        by_name = {str(category.get("name")): category for category in categories}
+        allowed = {"开场与自我介绍", "项目与经历", "岗位匹配", "行为面试", "专业能力"}
+        seen = {_normalize_question(q) for q in (exclude_questions or [])}
+        seen.update(_normalize_question(q) for q in collect_question_texts(base))
+        added = 0
+        for category in incoming[:5]:
+            if not isinstance(category, dict) or category.get("name") not in allowed:
+                continue
+            name = category["name"]
+            questions = category.get("questions")
+            if not isinstance(questions, list):
+                continue
+            for item in questions[:2]:
+                if not isinstance(item, dict):
+                    continue
+                question = str(item.get("question") or "").strip()[:300]
+                normalized = _normalize_question(question)
+                if not normalized or normalized in seen:
+                    continue
+                seen.add(normalized)
+                if name not in by_name:
+                    by_name[name] = {"name": name, "questions": []}
+                    categories.append(by_name[name])
+                by_name[name]["questions"].append({
+                    "question": question, "tip": str(item.get("tip") or "")[:200],
+                    "focus": str(item.get("focus") or "")[:80], "source": "qwen",
+                })
+                added += 1
+        if not added:
+            return None
+        total = sum(len(category["questions"]) for category in categories)
+        return {**base, "categories": categories, "question_count": total, "mode": "hybrid",
+                "summary": f"本轮共 {total} 道面试题，包含本地题库和千问补充的 {added} 道题。"}
+    except Exception:
+        return None
+
+
 def enhance_interview_prep_with_ai(
     base: dict[str, Any],
     sections: dict[str, list[str]],
@@ -375,9 +450,7 @@ def enhance_interview_prep_with_ai(
     from app.core.env import is_production_like
 
     if is_production_like():
-        if raise_on_failure:
-            raise RuntimeError("生产环境面试训练使用本地题库。")
-        return None
+        return _enhance_production_interview(base, sections, exclude_questions)
     ai_config = get_ai_runtime_config()
     if not ai_config["api_key"]:
         if raise_on_failure:
@@ -484,12 +557,30 @@ def build_mock_interview_session(
                     "question": text,
                     "tip": question.get("tip", ""),
                     "focus": question.get("focus", ""),
+                    "source": question.get("source", "local"),
                     "time_limit_sec": time_limit,
                     "rubric": _rubric_for_focus(str(question.get("focus") or "")),
                 }
             )
 
     steps = _pick_mock_steps(all_steps, max_steps, excluded=excluded, rng=rng)
+    if interview_prep.get("mode") == "hybrid" and len(steps) >= 2:
+        for source in ("local", "qwen"):
+            if any(step.get("source") == source for step in steps):
+                continue
+            candidates = [
+                step for step in all_steps
+                if step.get("source") == source
+                and _normalize_question(step["question"]) not in excluded
+                and all(step["question"] != selected["question"] for selected in steps)
+            ]
+            if candidates:
+                replacement = rng.choice(candidates)
+                index = next(
+                    (i for i in range(len(steps) - 1, -1, -1) if steps[i]["category"] == replacement["category"]),
+                    len(steps) - 1,
+                )
+                steps[index] = replacement
     for index, step in enumerate(steps):
         step["step_no"] = index + 1
 

@@ -133,7 +133,7 @@ onMounted(() => {
             class="primary-action"
             type="button"
             :disabled="generating || loading || !selectedRecordId"
-            @click="generateInterview(true)"
+            @click="generateInterview(platform.enhancedAnalysisEnabled)"
           >
             <Sparkles :size="16" />
             {{ generating ? '生成中…' : questionCount || mockInterview.steps?.length ? '换一套题目' : '生成面试题' }}
@@ -153,11 +153,11 @@ onMounted(() => {
           </div>
           <div>
             <span>生成模式</span>
-            <strong>{{ interviewPrep.mode === 'deepseek' ? '增强' : '规则' }}</strong>
+            <strong>{{ interviewPrep.mode === 'hybrid' ? '本地题库 + 千问' : interviewPrep.mode === 'deepseek' ? '增强' : '本地题库' }}</strong>
           </div>
         </div>
         <p v-else class="empty-inline">
-          面试题会基于岗位匹配、诊断建议和简历经历生成，不再占用简历分析详情页。
+          本地题库结合简历经历出题；启用增强分析时，千问使用固定技能词和栏目统计补充题目。
         </p>
       </section>
 

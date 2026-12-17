@@ -1,10 +1,50 @@
 import random
+import json
+from types import SimpleNamespace
+
+from app.services import interview_engine
 
 from app.services.interview_engine import (
     build_interview_prep,
     build_mock_interview_session,
     collect_question_texts,
 )
+
+
+def test_production_interview_combines_local_and_qwen_without_raw_text(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setattr(interview_engine, "get_ai_runtime_config", lambda: {
+        "api_key": "test-key", "api_url": "https://example.test", "model": "qwen-plus",
+    })
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured.update(kwargs["payload"])
+        body = {"categories": [{"name": "专业能力", "questions": [
+            {"question": "如何验证PLC程序的输入输出？", "tip": "说明验证步骤", "focus": "技能应用"},
+        ]}]}
+        return SimpleNamespace(json=lambda: {"choices": [{"message": {"content": json.dumps(body)}}]})
+
+    monkeypatch.setattr(interview_engine, "post_ai_json", fake_post)
+    prep = build_interview_prep(
+        {"skills": ["张三熟悉PLC，电话13800000000"]}, {}, [], "私人岗位",
+        enable_ai=True, raise_on_ai_failure=True, rng=random.Random(2),
+    )
+    assert prep["mode"] == "hybrid"
+    assert "张三" not in str(captured) and "13800000000" not in str(captured) and "私人岗位" not in str(captured)
+    assert "PLC" in str(captured)
+    session = build_mock_interview_session(prep, rng=random.Random(3))
+    assert {step["source"] for step in session["steps"]} == {"local", "qwen"}
+
+
+def test_production_interview_falls_back_to_local_when_qwen_fails(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setattr(interview_engine, "get_ai_runtime_config", lambda: {"api_key": "test-key", "api_url": "https://example.test", "model": "qwen-plus"})
+    def fail(*args, **kwargs):
+        raise RuntimeError("network unavailable")
+    monkeypatch.setattr(interview_engine, "post_ai_json", fail)
+    prep = build_interview_prep({"skills": ["PLC"]}, {}, [], enable_ai=True, raise_on_ai_failure=True)
+    assert prep["mode"] == "offline" and prep["question_count"] > 0
 
 
 def test_build_interview_prep_has_categories():

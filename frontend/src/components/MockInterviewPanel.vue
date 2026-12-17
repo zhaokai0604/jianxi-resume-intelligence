@@ -323,6 +323,7 @@ onBeforeUnmount(() => {
     <article v-if="!isComplete && currentStep" class="mock-step-card">
       <div class="mock-step-meta">
         <span class="subtle-pill">{{ currentStep.focus || '综合' }}</span>
+        <span class="subtle-pill">{{ currentStep.source === 'qwen' ? '千问出题' : '本地题库' }}</span>
         <span class="mock-timer"><Clock3 :size="14" /> {{ formatTime(elapsedSec) }} / 建议 {{ currentStep.time_limit_sec }}s</span>
       </div>
       <p class="mock-question">{{ currentStep.question }}</p>
