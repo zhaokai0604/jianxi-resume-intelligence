@@ -213,6 +213,8 @@ def run_analysis_pipeline(
     match_result = result.get("match_result", {}) if isinstance(result.get("match_result"), dict) else {}
     sections = result.get("sections", {}) if isinstance(result.get("sections"), dict) else parsed.get("sections", {}) or {}
     evidence = result.get("evidence", {}) if isinstance(result.get("evidence"), dict) else {}
+    missing_sections = evidence.get("missing_sections", parsed.get("missing_sections", []))
+    result["missing_sections"] = missing_sections
     resolved_target = str(result.get("target_position", target_position) or target_position)
 
     for word in (match_result.get("matched_keywords") or [])[:8]:
@@ -308,7 +310,7 @@ def run_analysis_pipeline(
     sections_payload["_entities"] = parsed.get("entities", {})
     sections_payload["_job_market_match"] = market_match
     sections_payload["_structured"] = structured
-    sections_payload["_missing_sections"] = parsed.get("missing_sections", [])
+    sections_payload["_missing_sections"] = missing_sections
     sections_payload["_rewrite_preview"] = rewrite_preview
     sections_payload["_skill_graph"] = skill_graph
     sections_payload["_low_snr_zones"] = result.get("low_snr_zones") or evidence.get("low_snr_zones") or []
@@ -322,7 +324,7 @@ def run_analysis_pipeline(
         result.get("structured_suggestions", []),
         match_result,
         str(result.get("parse_quality", "medium")),
-        parsed.get("missing_sections", []),
+        missing_sections,
         result.get("diagnosis", []),
     )
     total_ms = (perf_counter() - pipeline_started) * 1000

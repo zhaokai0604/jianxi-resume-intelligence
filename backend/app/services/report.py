@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
+from app.services.pipeline_utils import label_for_section
 from app.services.scoring import label_for_score
 
 
@@ -210,7 +211,7 @@ def _add_limits_docx(doc: Any, result: dict[str, Any]) -> None:
     doc.add_heading("使用边界与复核建议", level=1)
     missing = result.get("missing_sections") or []
     if missing:
-        doc.add_paragraph("未识别或未发现的板块：" + "、".join(str(item) for item in missing))
+        doc.add_paragraph("可补充的板块：" + "、".join(label_for_section(item) for item in missing))
     for item in (result.get("action_roadmap") or [])[:5]:
         if isinstance(item, dict):
             doc.add_paragraph(str(item.get("title") or item.get("action") or item), style="List Bullet")
@@ -351,7 +352,7 @@ def _add_limits_pdf(story: list[Any], styles: Any, result: dict[str, Any]) -> No
     story.append(Paragraph("使用边界与复核建议", styles["Heading2"]))
     missing = result.get("missing_sections") or []
     if missing:
-        story.append(Paragraph("未识别或未发现的板块：" + "、".join(str(item) for item in missing), styles["Normal"]))
+        story.append(Paragraph("可补充的板块：" + "、".join(label_for_section(item) for item in missing), styles["Normal"]))
     for item in (result.get("action_roadmap") or [])[:5]:
         text = item.get("title") or item.get("action") if isinstance(item, dict) else item
         story.append(Paragraph("- " + str(text), styles["Normal"]))

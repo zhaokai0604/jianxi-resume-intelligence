@@ -58,6 +58,7 @@ def test_vocational_resume_without_numbers_scores_on_evidence_and_exports_compar
     assert result["evidence"]["metric_line_count"] == 0
     assert result["evidence"]["hard_skill_evidence"]
     assert result["evidence"]["soft_skill_evidence"]
+    assert not {"internship", "projects", "skills"} & set(result["missing_sections"])
     generic = run_analysis_pipeline(resume, "", "", False)["result"]
     assert "job_match" not in generic["scores"]
     assert generic["total_score"] >= 85

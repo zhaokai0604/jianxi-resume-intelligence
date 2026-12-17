@@ -169,6 +169,8 @@ def build_evidence(
     missing_sections = [key for key in ["basic_info", "education", "internship", "projects", "skills"] if not sections.get(key)]
     if experience_lines:
         missing_sections = [key for key in missing_sections if key not in {"internship", "projects"}]
+    if hard_lines and "skills" in missing_sections:
+        missing_sections.remove("skills")
     return {
         "section_counts": section_counts,
         "missing_sections": missing_sections,
