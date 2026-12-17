@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from app.services.pipeline_utils import expand_keyword_variants, resume_contains_keyword
+from app.services.pipeline_utils import resume_contains_keyword
 
 CORPUS_PATH = Path(__file__).resolve().parents[3] / "data" / "job_market" / "public_job_samples.jsonl"
 FALLBACK_LABEL = "offline_rules_fallback"
@@ -50,6 +50,23 @@ _WEAK_SOLE_SKILLS = {
     "责任心",
     "团队",
 }
+_SKILL_ALIASES = {
+    "photoshop": ("ps",),
+    "illustrator": ("adobe illustrator",),
+    "excel": ("wps表格", "电子表格"),
+    "power bi": ("powerbi",),
+    "javascript": ("js", "es6"),
+    "typescript": ("ts",),
+    "mysql": ("mysql数据库",),
+    "数据分析": ("数据整理与分析", "统计分析"),
+    "数据可视化": ("可视化分析", "数据看板"),
+    "视频剪辑": ("视频编辑", "短视频剪辑"),
+    "新媒体运营": ("自媒体运营", "新媒体账号运营"),
+    "机械识图": ("机械制图", "工程图识读"),
+    "尺寸检测": ("尺寸测量", "尺寸检验"),
+    "设备维护": ("设备保养", "设备检修"),
+}
+_TITLE_STOPWORDS = {"工程师", "专员", "助理", "实习生", "实习", "岗位", "招聘", "工作", "人员", "主管", "经理"}
 
 
 @lru_cache(maxsize=1)
@@ -310,6 +327,10 @@ def _score_job_records(
     evidence_text = _section_evidence(sections)
     scored: list[tuple[float, dict[str, Any], list[str], dict[str, Any]]] = []
     for record in records:
+        if record.get("source_type") != "public_job_page" or record.get("review_status") not in {
+            "single_source_verified", "expert_reviewed"
+        }:
+            continue
         groups = _record_term_groups(record)
         terms = groups["all"]
         if not terms:
@@ -318,20 +339,26 @@ def _score_job_records(
         must_coverage = _coverage(groups["must"], matched)
         nice_coverage = _coverage(groups["nice"], matched)
         position_coverage = _coverage(groups["position"], matched)
-        resume_score = (must_coverage * 0.55) + (nice_coverage * 0.2) + (position_coverage * 0.25)
-        section_score = _section_score(matched, evidence_text)
-        context_terms = _tokens(requested)
-        context_score = (
-            len([term for term in terms if any(_contains_any(term, token) for token in context_terms)])
-            / max(min(len(context_terms), 8), 1)
-            if context_terms
-            else 0.0
-        )
-        score = (
-            resume_score * 0.65 + section_score * 0.15 + context_score * 0.2
-            if requested
-            else resume_score * 0.8 + section_score * 0.2
-        )
+        evidence_terms = groups["must"] or groups["position"]
+        section_score = _section_score(evidence_terms, evidence_text)
+        # 缺少加分项的岗位不因未设置加分项而损失分值。
+        dimensions = [(must_coverage, 0.60)] if groups["must"] else []
+        if groups["nice"]:
+            dimensions.append((nice_coverage, 0.10))
+        if groups["position"]:
+            dimensions.append((position_coverage, 0.15))
+        if evidence_text:
+            dimensions.append((section_score, 0.15))
+        weight = sum(value for _, value in dimensions)
+        score = sum(coverage * value for coverage, value in dimensions) / weight if weight else 0.0
+        if not groups["must"]:
+            score = min(score, 0.55)
+        elif must_coverage == 0:
+            score = min(score, 0.35)
+        if requested:
+            title_terms = groups["position"]
+            context_score = sum(_contains_any(requested, term) for term in title_terms) / len(title_terms) if title_terms else 0
+            score *= 0.85 + 0.15 * context_score
         if matched or score > 0:
             explanation = {
                 "must_coverage": round(must_coverage, 3),
@@ -354,7 +381,7 @@ def _record_term_groups(record: dict[str, Any]) -> dict[str, list[str]]:
     must_skills = _normalize_skill_list(record.get("must_skills"), record)
     nice_skills = _normalize_skill_list(record.get("nice_skills"), record, allow_derive=False)
     raw_groups = {
-        "position": [record.get("target_position", ""), record.get("category", "")],
+        "position": [record.get("target_position", "")],
         "must": must_skills,
         "nice": nice_skills,
     }
@@ -362,11 +389,15 @@ def _record_term_groups(record: dict[str, Any]) -> dict[str, list[str]]:
     for name, values in raw_groups.items():
         terms: list[str] = []
         for value in values:
-            for token in _tokens(str(value)):
+            if name == "position":
+                tokens = _title_terms(str(value))
+            else:
+                tokens = _skill_terms(str(value))
+            for token in tokens:
                 if token not in terms and len(token) >= 2:
                     terms.append(token)
         groups[name] = terms
-    groups["all"] = list(dict.fromkeys(groups["position"] + groups["must"] + groups["nice"]))[:32]
+    groups["all"] = list(dict.fromkeys(groups["position"] + groups["must"] + groups["nice"]))
     return groups
 
 
@@ -403,15 +434,11 @@ def _section_evidence(sections: dict[str, Any] | None) -> dict[str, str]:
 def _section_score(matched: list[str], evidence: dict[str, str]) -> float:
     if not matched or not evidence:
         return 0.0
-    weights = {"skills": 1.5, "projects": 1.35, "internship": 1.35, "experience": 1.25, "education": 0.8}
-    total = 0.0
-    hit = 0.0
-    for name, text in evidence.items():
-        weight = weights.get(name, 1.0)
-        total += weight
-        if any(_contains_any(text.lower(), term) for term in matched):
-            hit += weight
-    return hit / total if total else 0.0
+    practice = " ".join(
+        text.lower() for name, text in evidence.items()
+        if name in {"projects", "internship", "experience", "work", "campus", "skills"}
+    )
+    return sum(_contains_any(practice, term) for term in matched) / len(matched)
 
 
 def _education_alignment(resume: str, record: dict[str, Any]) -> str:
@@ -513,8 +540,34 @@ def _derive_skills_from_record(record: dict[str, Any]) -> list[str]:
 
 
 def _contains_any(text: str, term: str) -> bool:
-    variants = expand_keyword_variants(term)
+    variants = {term.lower()}
+    for canonical, aliases in _SKILL_ALIASES.items():
+        family = {canonical, *aliases}
+        if term.lower() in family:
+            variants.update(family)
+    # 原有扩展中部分词是上下位关系，推荐岗位时只采用明确的同义表达。
     return any(resume_contains_keyword(text, variant) for variant in variants)
+
+
+def _skill_terms(value: str) -> list[str]:
+    parts = re.split(r"[、，,；;|/\n]+", value.lower())
+    terms = []
+    for part in parts:
+        part = re.sub(r"^(?:熟练使用|熟练掌握|熟悉|掌握|了解|具备|能够|具备良好的)", "", part.strip())
+        part = part.strip(" ：:。")
+        if 2 <= len(part) <= 32 and part not in terms:
+            terms.append(part)
+    return terms
+
+
+def _title_terms(value: str) -> list[str]:
+    import jieba
+
+    tokens = jieba.lcut(value.lower())
+    return list(dict.fromkeys(
+        token.strip() for token in tokens
+        if len(token.strip()) >= 2 and token.strip() not in _TITLE_STOPWORDS
+    ))
 
 
 def _tokens(value: str) -> list[str]:

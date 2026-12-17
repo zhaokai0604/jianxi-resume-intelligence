@@ -1,6 +1,25 @@
 from app.services import job_market
 
 
+def test_recommendation_uses_skill_evidence_and_aliases_without_optional_penalty(monkeypatch):
+    monkeypatch.setattr(job_market, "load_verified_jobs", lambda: ({
+        "source_type": "public_job_page",
+        "review_status": "single_source_verified",
+        "target_position": "平面设计师",
+        "category": "设计",
+        "must_skills": ["Photoshop", "Illustrator"],
+        "nice_skills": [],
+    },))
+    ranked = job_market.rank_jobs_for_resume(
+        "求职意向：平面设计。使用 PS、Illustrator 制作海报。",
+        {"skills": ["PS、Illustrator"], "projects": ["使用 PS、Illustrator 制作海报"]},
+    )
+    assert ranked[0]["must_coverage"] == 1
+    assert ranked[0]["match_percent"] >= 85
+    unrelated = job_market.rank_jobs_for_resume("学习 Python", {"skills": ["Python"]})
+    assert not unrelated
+
+
 def test_select_job_prefers_verified_detail_record(monkeypatch):
     monkeypatch.setattr(
         job_market,
