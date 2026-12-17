@@ -1,3 +1,4 @@
+import re
 import shutil
 import uuid
 from pathlib import Path
@@ -25,6 +26,11 @@ def validate_upload(filename: str, size: int, allow_zip: bool = False) -> None:
     max_bytes = max_mb * 1024 * 1024
     if size > max_bytes:
         raise HTTPException(status_code=400, detail=f"文件超过 {max_mb}MB 限制。")
+    stem = Path(filename).stem
+    if suffix in ALLOWED_SINGLE_EXTENSIONS and "简历" not in stem and re.search(
+        r"学籍在线验证报告|学历在线验证报告|学位在线验证报告|学历证书电子注册备案表", stem
+    ):
+        raise HTTPException(status_code=400, detail="该文件名显示为学籍或学历验证材料，请上传个人求职简历。")
 
 
 def save_upload_bytes(content: bytes, filename: str, directory: Path | None = None) -> Path:

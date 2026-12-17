@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import secrets
 import time
@@ -77,7 +78,24 @@ class GuestSessionMiddleware(BaseHTTPMiddleware):
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    yield
+    task = None
+    if is_production_like():
+        from app.services.analysis_stream import recover_interrupted_live_analyses
+
+        async def recover_loop():
+            while True:
+                try:
+                    recover_interrupted_live_analyses()
+                except Exception:
+                    logger.exception("流式分析任务恢复失败")
+                await asyncio.sleep(60)
+
+        task = asyncio.create_task(recover_loop())
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
 
 
 app = FastAPI(

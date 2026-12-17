@@ -18,6 +18,37 @@ _live_running: set[int] = set()
 _live_lock = threading.Lock()
 
 
+def recover_interrupted_live_analyses() -> None:
+    """重跑进程中断后遗留的流式任务，避免永久停在处理中。"""
+    from datetime import timedelta
+
+    from app.services.platform_service import process_single_analysis
+    from app.utils.time import utc_now
+
+    recovered = []
+    with _live_lock, SessionLocal() as db:
+        records = db.query(AnalysisRecord).filter(
+            AnalysisRecord.status == "processing",
+            AnalysisRecord.batch_task_id.is_(None),
+            AnalysisRecord.created_at < utc_now() - timedelta(minutes=5),
+        ).all()
+        for record in records:
+            if record.id in _live_running:
+                continue
+            sections = loads(record.sections_json, {})
+            job = sections.get("_job", {}) if isinstance(sections, dict) else {}
+            if not isinstance(job, dict) or not job.get("live_claimed"):
+                continue
+            job["live_claimed"] = False
+            job["stream"] = False
+            sections["_job"] = job
+            record.sections_json = dumps(sections)
+            recovered.append(record.id)
+        db.commit()
+    for record_id in recovered:
+        threading.Thread(target=process_single_analysis, args=(record_id,), daemon=True).start()
+
+
 def _event(event: str, data: dict[str, Any]) -> str:
     payload = json.dumps({"event": event, **data}, ensure_ascii=False)
     return f"event: {event}\ndata: {payload}\n\n"
@@ -147,6 +178,9 @@ def iter_live_analysis_and_persist(record_id: int) -> Iterator[str]:
             # 标记已认领，防止后台误跑
             job_meta["stream"] = True
             job_meta["live_claimed"] = True
+            from app.utils.time import utc_now
+
+            job_meta["live_claimed_at"] = utc_now().isoformat()
             sections = loads(record.sections_json, {})
             if not isinstance(sections, dict):
                 sections = {}
@@ -162,7 +196,7 @@ def iter_live_analysis_and_persist(record_id: int) -> Iterator[str]:
 
         def worker() -> None:
             try:
-                holder["pipeline"] = run_analysis_pipeline(
+                pipeline = run_analysis_pipeline(
                     path,
                     target_position,
                     job_description,
@@ -170,8 +204,21 @@ def iter_live_analysis_and_persist(record_id: int) -> Iterator[str]:
                     profile,
                     event_sink=sink,
                 )
+                with SessionLocal() as db:
+                    record = db.query(AnalysisRecord).filter(AnalysisRecord.id == record_id).first()
+                    if not record:
+                        raise ValueError("记录在落库前丢失。")
+                    if record.status == "processing":
+                        apply_pipeline_result_to_record(db, record, pipeline)
+                holder["pipeline"] = pipeline
             except Exception as exc:  # noqa: BLE001
                 holder["error"] = str(exc)
+                with SessionLocal() as db:
+                    record = db.query(AnalysisRecord).filter(AnalysisRecord.id == record_id).first()
+                    if record and record.status == "processing":
+                        record.status = "failed"
+                        record.error_message = str(exc)
+                        db.commit()
             finally:
                 event_q.put(None)
                 with _live_lock:
@@ -189,36 +236,23 @@ def iter_live_analysis_and_persist(record_id: int) -> Iterator[str]:
             yield _event(event, data)
 
         if holder.get("error"):
-            with SessionLocal() as db:
-                record = db.query(AnalysisRecord).filter(AnalysisRecord.id == record_id).first()
-                if record and record.status == "processing":
-                    record.status = "failed"
-                    record.error_message = str(holder["error"])
-                    db.commit()
             yield _event("stream_error", {"message": holder["error"], "record_id": record_id})
             return
 
         pipeline = holder.get("pipeline") or {}
-        with SessionLocal() as db:
-            record = db.query(AnalysisRecord).filter(AnalysisRecord.id == record_id).first()
-            if not record:
-                yield _event("stream_error", {"message": "记录在落库前丢失。"})
-                return
-            if record.status == "processing":
-                apply_pipeline_result_to_record(db, record, pipeline)
-            result = pipeline.get("result") if isinstance(pipeline.get("result"), dict) else {}
-            rewrite = result.get("rewrite_preview") if isinstance(result.get("rewrite_preview"), dict) else {}
-            optimized = rewrite.get("optimized_resume") if isinstance(rewrite.get("optimized_resume"), dict) else {}
-            yield _event(
-                "done",
-                {
-                    "message": "分析完成，结果已落库",
-                    "total_score": result.get("total_score", record.total_score),
-                    "change_count": optimized.get("change_count", 0),
-                    "record_id": record_id,
-                    "persisted": True,
-                },
-            )
+        result = pipeline.get("result") if isinstance(pipeline.get("result"), dict) else {}
+        rewrite = result.get("rewrite_preview") if isinstance(result.get("rewrite_preview"), dict) else {}
+        optimized = rewrite.get("optimized_resume") if isinstance(rewrite.get("optimized_resume"), dict) else {}
+        yield _event(
+            "done",
+            {
+                "message": "分析完成，结果已落库",
+                "total_score": result.get("total_score", 0),
+                "change_count": optimized.get("change_count", 0),
+                "record_id": record_id,
+                "persisted": True,
+            },
+        )
     finally:
         if not pipeline_worker_started:
             with _live_lock:

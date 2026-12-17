@@ -123,6 +123,8 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 
 ## 开发与质量验证
 
+上传学籍、学历在线验证报告等明确命名的材料时，接口会立即提示上传求职简历。其他文件仍需解析正文并核对简历结构。流式连接断开后后台继续保存分析结果，生产环境定期恢复中断遗留的流式任务。
+
 ```powershell
 # 后端：安装依赖后执行
 .\backend\.venv\Scripts\python.exe -m ruff check backend
