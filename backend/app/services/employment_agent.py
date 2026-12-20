@@ -19,6 +19,7 @@ from app.models.employment_agent import EmploymentConversation, EmploymentTurn
 from app.models.entities import AnalysisRecord, JobProfile, User
 from app.services.ai_http import get_ai_session
 from app.services.employment_coaching import coaching_reply, update_coaching_facts
+from app.services.employment_memory import memory_enabled, memory_proposal, recall_memory
 from app.services.external_evidence import build_external_evidence
 from app.services.interview_engine import build_interview_prep
 from app.services.job_market import list_public_jobs
@@ -448,10 +449,11 @@ def enhance_answer(evidence, skill, on_delta):
 
 def persist_turn(turn_id, attempt, values):
     with SessionLocal() as db:
-        db.execute(update(EmploymentTurn).where(
+        changed = db.execute(update(EmploymentTurn).where(
             EmploymentTurn.id == turn_id, EmploymentTurn.attempt == attempt, EmploymentTurn.status == "pending",
-        ).values(updated_at=utc_now(), **values))
+        ).values(updated_at=utc_now(), **values)).rowcount
         db.commit()
+        return bool(changed)
 
 
 async def run_turn(turn_id, attempt):
@@ -465,6 +467,19 @@ async def run_turn(turn_id, attempt):
             return
         user_id, org_id = user.id, conversation.organization_id
         context, skill, message = dict(turn.context), turn.skill_snapshot, turn.user_text
+        proposal = memory_proposal(message)
+        enabled = memory_enabled(db, user_id, org_id) if proposal is not None else None
+        memories = recall_memory(db, user_id, org_id) if proposal is None else {}
+    if proposal is not None:
+        proposal_evidence = {"memory_proposals": proposal} if isinstance(proposal, list) else {"memory_proposal": proposal}
+        answer = (
+            "请确认下面的求职记忆。" if proposal and enabled else
+            "求职记忆已关闭，可以从设置中启用。" if not enabled else
+            "请只提供简短的求职偏好或脱敏实践摘要。可以用「记住目标岗位：软件测试」这样的格式。"
+        )
+        persist_turn(turn_id, attempt, {"answer": answer, "status": "complete",
+                                      "evidence": proposal_evidence if proposal and enabled else {}})
+        return
     original_position = public_label(context.get("position"))
     context["position"] = infer_position(message) or original_position
     if context["position"] != original_position:
@@ -473,8 +488,14 @@ async def run_turn(turn_id, attempt):
     jd = re.search(r"(?:招聘要求|JD|任职要求)[：:]\s*(.{4,1600})", message, re.I | re.S)
     if jd:
         context["jd"] = jd[1]
+    effective = dict(context)
+    recalled = []
+    for kind in ("position", "region"):
+        if not context.get(kind) and kind in memories:
+            effective[kind] = memories[kind]["content"]
+            recalled.append(memories[kind])
     try:
-        evidence = await gather_evidence(user_id, org_id, context, skill)
+        evidence = await gather_evidence(user_id, org_id, effective, skill)
         coaching = None
         if skill["slug"] == "resume-review" and evidence.get("read_diagnosis", {}).get("status") == "ok":
             facts = context.get("coaching_facts") or []
@@ -484,14 +505,34 @@ async def run_turn(turn_id, attempt):
             context["coaching_facts"] = facts
             context["coaching_active"] = True
             coaching = {"facts": facts, "changes": changes}
-        answer = local_answer(evidence, context, message, coaching)
+        answer = local_answer(evidence, effective, message, coaching)
+        if skill["slug"] == "job-search" and "stage" in memories:
+            stage = memories["stage"]
+            answer += f"\n\n若仍在准备{stage['content']}，优先核对该公告的招聘对象和申请时间。"
+            recalled.append(stage)
+        if coaching is not None and not coaching["facts"] and "experience" in memories:
+            experience = memories["experience"]
+            answer += f"\n\n你曾保存这条自述实践摘要「{experience['content']}」。如果和本次岗位有关，可以先补本人完成的任务和留下的记录。"
+            recalled.append(experience)
+        guidance = memories.get("guidance")
+        if guidance and re.search(r"先给|直接|简洁|少写", guidance["content"]) and "\n\n建议表述\n" in answer:
+            relevant = re.search(r"建议表述\n「[^」]+」", answer)
+            if relevant:
+                answer = relevant[0] + "\n\n" + answer.replace("\n\n" + relevant[0], "", 1)
+                recalled.append(guidance)
         visible_evidence = {tool: {key: value for key, value in result.items() if key != "external"}
                             for tool, result in evidence.items()}
-        await anyio.to_thread.run_sync(persist_turn, turn_id, attempt,
-                                       {"answer": answer, "evidence": visible_evidence, "context": context})
+        if recalled:
+            visible_evidence["memory_used"] = [
+                {key: entry[key] for key in ("id", "kind", "content")} for entry in recalled
+            ]
+        if not await anyio.to_thread.run_sync(persist_turn, turn_id, attempt,
+                                              {"answer": answer, "evidence": visible_evidence, "context": context}):
+            return
 
         def publish_delta(text):
-            persist_turn(turn_id, attempt, {"answer": answer + "\n\n下一步建议\n" + text})
+            if not persist_turn(turn_id, attempt, {"answer": answer + "\n\n下一步建议\n" + text}):
+                raise InterruptedError("Employment turn was removed")
 
         extra = ""
         if coaching is None and skill["slug"] != "job-search":
@@ -501,6 +542,8 @@ async def run_turn(turn_id, attempt):
         if skill.get("instructions"):
             answer += "\n\n技能指导要点\n" + skill["instructions"]
         values = {"answer": answer, "evidence": visible_evidence, "context": context, "status": "complete"}
+    except InterruptedError:
+        return
     except Exception:
         logger.exception("就业会话工具调用失败，消息编号 %s", turn_id)
         values = {"status": "failed"}

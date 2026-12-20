@@ -6,6 +6,7 @@ from app.models.employment_agent import EmploymentTurn
 from app.models.entities import AnalysisRecord, User
 from app.services import employment_agent
 from app.services.employment_coaching import update_coaching_facts
+from app.services.employment_memory import memory_proposal
 from app.utils.json_tools import dumps
 from app.utils.time import utc_now
 
@@ -154,3 +155,83 @@ def test_coaching_ignores_hypothetical_experience_and_applies_explicit_count_cor
     assert not employment_agent.useful_search_title("西安信号完整性工程师招聘", "轨道信号检修助理")
     assert employment_agent.useful_search_title("城市轨道交通信号检修职业技能等级标准", "轨道信号检修助理")
     assert employment_agent.public_source_type("城市轨道交通信号检修职业技能等级标准") == "职业标准资料"
+
+
+def test_confirm_memory_recall_explicit_priority_and_delete_choice(client, monkeypatch):
+    login(client)
+    monkeypatch.setattr(employment_agent, "search_web", lambda *_: {"status": "empty", "items": []})
+    memories = "/api/employment/memories"
+
+    def new_thread():
+        return "/api/employment/conversations/" + str(client.post("/api/employment/conversations").json()["id"])
+
+    def ask(path, text, **kwargs):
+        response = client.post(path + "/turns", json={"request_key": str(uuid4()), "text": text, **kwargs})
+        assert response.status_code == 202, response.text
+        return client.get(path).json()["turns"][-1]
+
+    source = new_thread()
+    assert client.patch(source, json={"title": "我的求职方向"}).json()["title"] == "我的求职方向"
+    proposal = ask(source, "记住目标岗位：软件测试")
+    assert proposal["status"] == "complete"
+    assert proposal["memory_proposal"] == {"kind": "position", "content": "软件测试"}
+    assert client.get(source).json()["title"] == "我的求职方向"
+    assert client.get(memories).json()["items"] == []
+    confirmed = client.put(memories, json={**proposal["memory_proposal"], "source_turn_id": proposal["id"]})
+    assert confirmed.status_code == 200
+
+    work = new_thread()
+    recalled = ask(work, "岗位要求有哪些？")
+    assert "软件测试" in recalled["answer"]
+    assert recalled["memory_used"][0]["kind"] == "position"
+    assert not recalled["context"]["position"]
+    overridden = ask(work, "我想投设备维修，查岗位要求。")
+    assert overridden["context"]["position"] == "设备维修"
+    assert overridden["memory_used"] == []
+    assert client.put(memories + "/settings", json={"enabled": False}).status_code == 200
+    assert ask(new_thread(), "岗位要求有哪些？")["memory_used"] == []
+    assert client.put(memories, json={"kind": "region", "content": "西安"}).status_code == 409
+    assert client.get(memories).json()["items"]
+    client.put(memories + "/settings", json={"enabled": True})
+
+    second = new_thread()
+    proposal = ask(second, "记住意向城市：西安")
+    city = client.put(memories, json={**proposal["memory_proposal"], "source_turn_id": proposal["id"]})
+    assert city.status_code == 200
+    assert client.delete(source).status_code == 200
+    assert client.get(source).status_code == 404
+    assert next(item for item in client.get(memories).json()["items"] if item["kind"] == "position")["source_conversation_id"] is None
+    assert client.delete(second + "?remove_memories=true").status_code == 200
+    assert [item["kind"] for item in client.get(memories).json()["items"]] == ["position"]
+    assert client.delete(memories).json()["deleted"] == 1
+    assert ask(new_thread(), "岗位要求有哪些？")["memory_used"] == []
+
+
+def test_memory_and_conversation_removal_are_account_scoped(client):
+    login(client)
+    base = "/api/employment"
+    path = base + "/conversations/" + str(client.post(base + "/conversations").json()["id"])
+    proposed = client.post(path + "/turns", json={"request_key": str(uuid4()), "text": "记住意向城市：西安"})
+    memory = client.put(base + "/memories", json={
+        "kind": "region", "content": "西安", "source_turn_id": proposed.json()["id"],
+    }).json()
+    assert client.put(base + "/memories", json={"kind": "experience", "content": "电话：13800000000"}).status_code == 400
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/register", json={
+        "username": "memoryother", "password": "Password2", "confirm_password": "Password2",
+    }).status_code == 200
+    assert client.delete(path).status_code == 404
+    assert client.delete(f'{base}/memories/{memory["id"]}').status_code == 404
+    assert client.get(base + "/memories").json()["items"] == []
+    client.post("/api/auth/logout")
+    login(client)
+    assert client.delete(path).status_code == 200
+    assert not employment_agent.persist_turn(proposed.json()["id"], 1, {"answer": "late response"})
+
+
+def test_compound_memory_splits_into_confirmable_items():
+    assert memory_proposal("记住我优先考虑西安的设备维修实习") == [
+        {"kind": "region", "content": "西安"},
+        {"kind": "position", "content": "设备维修"},
+        {"kind": "stage", "content": "实习"},
+    ]

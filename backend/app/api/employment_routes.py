@@ -1,18 +1,26 @@
 from datetime import timedelta
+from typing import Literal
 from uuid import UUID
 
 import yaml
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.actor import ActorContext, resolve_actor, scope_records
 from app.core.database import get_db
-from app.models.employment_agent import EmploymentConversation, EmploymentSkill, EmploymentTurn
+from app.models.employment_agent import (
+    EmploymentConversation,
+    EmploymentMemory,
+    EmploymentMemorySettings,
+    EmploymentSkill,
+    EmploymentTurn,
+)
 from app.models.entities import AnalysisRecord
 from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, select_skill
+from app.services.employment_memory import memory_enabled, memory_payload, memory_scope, validate_memory
 from app.services.rate_limit import check_rate_limit
 from app.utils.time import utc_now
 
@@ -62,6 +70,20 @@ class SkillImport(BaseModel):
     definition: str = Field(min_length=1, max_length=6000)
 
 
+class ConversationTitle(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+
+
+class MemorySetting(BaseModel):
+    enabled: bool
+
+
+class MemoryInput(BaseModel):
+    kind: Literal["position", "region", "stage", "experience", "guidance"]
+    content: str = Field(min_length=1, max_length=180)
+    source_turn_id: int | None = Field(default=None, gt=0)
+
+
 def signed_in(request: Request, db: Session = Depends(get_db)) -> ActorContext:
     actor = resolve_actor(request, db)
     if actor.is_guest:
@@ -98,7 +120,10 @@ def turn_payload(row, now=None):
         "id": row.id, "request_key": row.request_key, "text": row.user_text,
         "answer": row.answer, "status": status, "context": row.context,
         "skill": {key: row.skill_snapshot.get(key) for key in ("slug", "name", "version")},
-        "evidence": row.evidence,
+        "evidence": {key: value for key, value in row.evidence.items() if not key.startswith("memory_")},
+        "memory_proposal": row.evidence.get("memory_proposal"),
+        "memory_proposals": row.evidence.get("memory_proposals", []),
+        "memory_used": row.evidence.get("memory_used", []),
     }
 
 
@@ -126,6 +151,108 @@ def read_conversation(conversation_id: int, actor: ActorContext = Depends(signed
         EmploymentTurn.conversation_id == item.id
     ).order_by(EmploymentTurn.id.desc()).limit(100)).all()
     return {"id": item.id, "title": item.title, "turns": [turn_payload(row) for row in reversed(rows)]}
+
+
+@router.patch("/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: int, payload: ConversationTitle, actor: ActorContext = Depends(signed_in),
+    db: Session = Depends(get_db),
+):
+    item = find_conversation(db, actor, conversation_id)
+    title = " ".join(payload.title.split())
+    if not title:
+        raise HTTPException(422, "请输入对话标题")
+    db.execute(update(EmploymentConversation).where(EmploymentConversation.id == item.id).values(
+        title=title, lock_version=EmploymentConversation.lock_version + 1,
+    ))
+    db.commit()
+    return {"id": conversation_id, "title": title}
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: int, remove_memories: bool = False, actor: ActorContext = Depends(signed_in),
+    db: Session = Depends(get_db),
+):
+    item = find_conversation(db, actor, conversation_id)
+    locked = db.execute(update(EmploymentConversation).where(EmploymentConversation.id == item.id).values(
+        lock_version=EmploymentConversation.lock_version + 1,
+    )).rowcount
+    if not locked:
+        raise HTTPException(404, "会话不存在")
+    linked = (EmploymentMemory.source_conversation_id == item.id, EmploymentMemory.user_id == actor.user.id,
+              EmploymentMemory.organization_id == actor.organization_id)
+    if remove_memories:
+        db.execute(delete(EmploymentMemory).where(*linked))
+    else:
+        db.execute(update(EmploymentMemory).where(*linked).values(source_conversation_id=None))
+    db.execute(delete(EmploymentTurn).where(EmploymentTurn.conversation_id == item.id))
+    db.execute(delete(EmploymentConversation).where(EmploymentConversation.id == item.id))
+    db.commit()
+    return {"deleted": True}
+
+
+@router.get("/memories")
+def list_memories(actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    user_id, org_id = actor.user.id, actor.organization_id
+    rows = db.scalars(memory_scope(user_id, org_id).order_by(EmploymentMemory.kind))
+    return {"enabled": memory_enabled(db, user_id, org_id), "items": [memory_payload(row) for row in rows]}
+
+
+@router.put("/memories/settings")
+def set_memory(payload: MemorySetting, actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    db.merge(EmploymentMemorySettings(user_id=actor.user.id, organization_id=actor.organization_id,
+                                      enabled=payload.enabled))
+    db.commit()
+    return {"enabled": payload.enabled}
+
+
+@router.put("/memories")
+def save_memory(payload: MemoryInput, actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    user_id, org_id = actor.user.id, actor.organization_id
+    if not memory_enabled(db, user_id, org_id):
+        raise HTTPException(409, "求职记忆已关闭，请先在设置中启用")
+    value = validate_memory(payload.kind, payload.content)
+    source_id = None
+    if payload.source_turn_id is not None:
+        turn = db.get(EmploymentTurn, payload.source_turn_id)
+        if not turn:
+            raise HTTPException(404, "记忆建议不存在")
+        conversation = find_conversation(db, actor, turn.conversation_id)
+        proposals = turn.evidence.get("memory_proposals") or [turn.evidence.get("memory_proposal")]
+        if {"kind": payload.kind, "content": value} not in proposals:
+            raise HTTPException(409, "记忆建议已更新，请重新确认")
+        source_id = conversation.id
+        if not db.execute(update(EmploymentConversation).where(EmploymentConversation.id == source_id)
+                          .values(lock_version=EmploymentConversation.lock_version + 1)).rowcount:
+            raise HTTPException(404, "记忆建议来源已删除")
+    item = db.scalar(memory_scope(user_id, org_id).where(EmploymentMemory.kind == payload.kind))
+    if item is None:
+        item = EmploymentMemory(user_id=user_id, organization_id=org_id, kind=payload.kind)
+        db.add(item)
+    item.content = value
+    if source_id is not None:
+        item.source_conversation_id = source_id
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        raise HTTPException(409, "记忆刚刚更新，请刷新后再试") from exc
+    return memory_payload(item)
+
+
+@router.delete("/memories")
+@router.delete("/memories/{memory_id}")
+def delete_memory(memory_id: int | None = None, actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    statement = delete(EmploymentMemory).where(
+        EmploymentMemory.user_id == actor.user.id, EmploymentMemory.organization_id == actor.organization_id,
+    )
+    if memory_id is not None:
+        statement = statement.where(EmploymentMemory.id == memory_id)
+    count = db.execute(statement).rowcount
+    if memory_id is not None and not count:
+        raise HTTPException(404, "记忆不存在")
+    db.commit()
+    return {"deleted": count}
 
 
 @router.post("/conversations/{conversation_id}/turns", status_code=202)
@@ -166,7 +293,7 @@ def create_turn(
     ).values(
         lock_version=EmploymentConversation.lock_version + 1,
         updated_at=utc_now(),
-        title=payload.text.splitlines()[0][:42] if previous is None else item.title,
+        title=payload.text.splitlines()[0][:42] if previous is None and item.title == "新对话" else item.title,
     )).rowcount
     if not changed:
         raise HTTPException(409, "会话刚刚更新，请重试")

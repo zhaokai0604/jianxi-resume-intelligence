@@ -1,7 +1,7 @@
 <script setup>
 import {
   ArrowRight, ArrowUp, BriefcaseBusiness, FileText, GraduationCap, LayoutGrid, Menu,
-  MessageSquare, Paperclip, Plus, Search, Settings, Sparkles, UserRound, Wrench, X,
+  MessageSquare, MoreHorizontal, Paperclip, Plus, Search, Settings, Sparkles, UserRound, Wrench, X,
 } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -36,6 +36,22 @@ const historyButton = ref(null)
 const historyCloseButton = ref(null)
 const toolsDialog = ref(null)
 const skillDialog = ref(null)
+const memoryDialog = ref(null)
+const threadDialog = ref(null)
+const memoryState = ref({ enabled: false, items: [] })
+const memoryDraft = ref(null)
+const memoryMessage = ref('')
+const memoryBusy = ref(false)
+const clearMemory = ref(false)
+const threadAction = ref(null)
+const threadTitle = ref('')
+const threadBusy = ref(false)
+const threadError = ref('')
+const removeLinkedMemories = ref(false)
+const memoryLabels = { position: '目标岗位', region: '意向城市', stage: '求职阶段', experience: '实践摘要', guidance: '指导偏好' }
+const linkedMemories = computed(() => memoryState.value.items.filter(
+  (entry) => entry.source_conversation_id === threadAction.value?.entry.id,
+))
 const composer = ref(null)
 const toolLabels = {
   search_jobs: '查岗位知识库',
@@ -137,22 +153,107 @@ async function initialize() {
     conversations.value = []
     skills.value = []
     resumes.value = []
+    memoryState.value = { enabled: false, items: [] }
     return
   }
   try {
-    const [threads, definitions, records] = await Promise.all([
+    const [threads, definitions, records, memory] = await Promise.all([
       employmentApi.conversations(), employmentApi.skills(), fetchHistory({ limit: 100, includeTotal: false }),
+      employmentApi.memories(),
     ])
     if (generation !== requestGeneration) return
     conversations.value = threads
     skills.value = definitions
     resumes.value = readyRecords(records)
+    memoryState.value = memory
     if (route.params.conversationId) {
       await refreshThread(Number(route.params.conversationId), generation, true)
     }
   } catch (error) {
     if (generation === requestGeneration) showError(error)
   }
+}
+
+async function openThreadActions(entry) {
+  threadTitle.value = entry.title
+  threadAction.value = { entry, mode: 'menu' }
+  removeLinkedMemories.value = false
+  threadError.value = ''
+  threadDialog.value.showModal()
+}
+
+async function chooseThreadAction(mode) {
+  threadError.value = ''
+  if (mode === 'delete') {
+    threadBusy.value = true
+    try {
+      memoryState.value = await employmentApi.memories()
+    } catch (error) {
+      threadError.value = error.message
+      return
+    } finally {
+      threadBusy.value = false
+    }
+  }
+  threadAction.value = { ...threadAction.value, mode }
+}
+
+async function finishThreadAction() {
+  const { entry, mode } = threadAction.value
+  threadBusy.value = true
+  threadError.value = ''
+  try {
+    if (mode === 'rename') {
+      const renamed = await employmentApi.rename(entry.id, threadTitle.value)
+      if (current.value?.id === entry.id) current.value.title = renamed.title
+      await refreshSidebar()
+    } else {
+      await employmentApi.deleteConversation(entry.id, removeLinkedMemories.value)
+      conversations.value = conversations.value.filter((row) => row.id !== entry.id)
+      if (Number(route.params.conversationId) === entry.id) {
+        await router.replace({ name: 'employment', params: { conversationId: '' } })
+      }
+      memoryState.value = await employmentApi.memories()
+    }
+    threadDialog.value.close()
+  } catch (error) {
+    threadError.value = error.message
+  } finally {
+    threadBusy.value = false
+  }
+}
+
+async function openMemory() {
+  memoryDraft.value = null
+  clearMemory.value = false
+  memoryMessage.value = ''
+  memoryDialog.value.showModal()
+  try {
+    memoryState.value = await employmentApi.memories()
+  } catch (error) {
+    memoryMessage.value = error.message
+  }
+}
+
+async function changeMemory(action) {
+  if (memoryBusy.value) return
+  memoryBusy.value = true
+  memoryMessage.value = ''
+  try {
+    await action()
+    memoryState.value = await employmentApi.memories()
+    memoryDraft.value = null
+    clearMemory.value = false
+  } catch (error) {
+    memoryMessage.value = error.message
+    if (!memoryDialog.value.open) showError(error)
+  } finally {
+    memoryBusy.value = false
+  }
+}
+
+function confirmMemory(turn, proposed) {
+  return changeMemory(() => employmentApi.saveMemory({ ...proposed, source_turn_id: turn.id }))
 }
 
 async function refreshThread(id, generation, initial = false) {
@@ -332,6 +433,7 @@ watch(() => [platform.auth.authenticated, route.params.conversationId], () => {
   showContext.value = false
   notice.value = ''
   if (!platform.auth.authenticated) skillDialog.value?.close()
+  if (!platform.auth.authenticated) memoryDialog.value?.close()
   void initialize()
 }, { immediate: true })
 onMounted(() => mobileLayout.addEventListener('change', handleLayoutChange))
@@ -362,15 +464,22 @@ onBeforeUnmount(() => {
         </label>
       </div>
       <nav class="thread-items" aria-label="历史对话列表">
-        <RouterLink v-for="entry in filteredConversations" :key="entry.id"
-          :to="{ name: 'employment', params: { conversationId: entry.id } }" class="thread-link"
-          @click="closeHistory()">
-          <MessageSquare :size="15" /><span :title="entry.title">{{ entry.title }}</span>
-        </RouterLink>
+        <div v-for="entry in filteredConversations" :key="entry.id" class="thread-row">
+          <RouterLink :to="{ name: 'employment', params: { conversationId: entry.id } }" class="thread-link"
+            @click="closeHistory()">
+            <MessageSquare :size="15" /><span :title="entry.title">{{ entry.title }}</span>
+          </RouterLink>
+          <button type="button" class="thread-more" :aria-label="'管理对话：' + entry.title" @click="openThreadActions(entry)">
+            <MoreHorizontal :size="18" />
+          </button>
+        </div>
         <p v-if="!filteredConversations.length" class="thread-placeholder">
           {{ historySearch ? '没有匹配的对话' : platform.auth.authenticated ? '还没有对话' : '登录后查看历史' }}
         </p>
       </nav>
+        <button v-if="platform.auth.authenticated" class="employment-account" type="button" @click="openMemory">
+          <Settings :size="17" /><span>求职记忆</span>
+        </button>
       <button class="employment-account" type="button" @click="closeHistory(); platform.openAuthPanel('login', false)">
         <UserRound :size="18" /><span>{{ platform.auth.authenticated ? platform.currentIdentityLabel : '登录 / 注册' }}</span>
       </button>
@@ -419,7 +528,85 @@ onBeforeUnmount(() => {
           <button class="employment-button tool-settings" type="button" @click="toolsDialog.close(); platform.openSettingsPanel()">
             <Settings :size="16" />设置
           </button>
+          <button v-if="platform.auth.authenticated" class="employment-button tool-settings" type="button"
+            @click="toolsDialog.close(); openMemory()"><Sparkles :size="16" />求职记忆</button>
         </div>
+      </dialog>
+
+      <dialog ref="threadDialog" aria-labelledby="thread-dialog-title" class="employment-dialog thread-dialog">
+        <div v-if="threadAction" class="employment-dialog-body">
+          <div class="dialog-heading">
+            <h2 id="thread-dialog-title">{{ { menu: '管理对话', rename: '重命名对话', delete: '删除对话' }[threadAction.mode] }}</h2>
+            <button type="button" class="employment-button" aria-label="关闭对话操作" @click="threadDialog.close()"><X :size="16" /></button>
+          </div>
+          <p v-if="threadError" class="skill-notice" role="alert">{{ threadError }}</p>
+          <div v-if="threadAction.mode === 'menu'" class="employment-actions">
+            <button class="employment-button" type="button" :disabled="threadBusy" @click="chooseThreadAction('rename')">重命名</button>
+            <button class="employment-button danger-action" type="button" :disabled="threadBusy" @click="chooseThreadAction('delete')">删除对话</button>
+          </div>
+          <form v-else class="thread-form" @submit.prevent="finishThreadAction">
+            <label v-if="threadAction.mode === 'rename'">对话标题<input v-model.trim="threadTitle" required maxlength="80" /></label>
+            <template v-else>
+              <p>将删除「{{ threadAction.entry.title }}」及其中的消息，无法撤销。简历和报告仍保存在原处。</p>
+              <label v-if="linkedMemories.length" class="memory-checkbox">
+                <input v-model="removeLinkedMemories" type="checkbox" />同时删除这段对话保存的求职记忆
+              </label>
+              <ul v-if="linkedMemories.length"><li v-for="entry in linkedMemories" :key="entry.id">{{ entry.content }}</li></ul>
+            </template>
+            <div class="employment-actions">
+              <button type="button" class="employment-button" :disabled="threadBusy" @click="threadDialog.close()">取消</button>
+              <button type="submit" class="employment-button" :class="{ 'danger-action': threadAction.mode === 'delete' }"
+                :disabled="threadBusy">{{ threadAction.mode === 'delete' ? '确认删除对话' : '保存标题' }}</button>
+            </div>
+          </form>
+        </div>
+      </dialog>
+
+      <dialog ref="memoryDialog" aria-labelledby="memory-dialog-title" class="employment-dialog">
+        <section class="employment-dialog-body memory-panel">
+          <div class="dialog-heading">
+            <h2 id="memory-dialog-title">求职记忆</h2>
+            <button type="button" class="employment-button" aria-label="关闭求职记忆" @click="memoryDialog.close()"><X :size="18" /></button>
+          </div>
+          <p>只保存你确认过的求职偏好和脱敏经历。关闭后暂停使用和添加，已有条目仍可删除。</p>
+          <label class="memory-checkbox">
+            <input type="checkbox" :checked="memoryState.enabled" :disabled="memoryBusy"
+              @change="changeMemory(() => employmentApi.memorySetting($event.target.checked))" />启用求职记忆
+          </label>
+          <p v-if="memoryMessage" role="alert" class="skill-notice">{{ memoryMessage }}</p>
+          <ul v-if="memoryState.items.length" class="memory-list">
+            <li v-for="entry in memoryState.items" :key="entry.id">
+              <div><strong>{{ memoryLabels[entry.kind] }}</strong><p>{{ entry.content }}</p></div>
+              <div class="employment-actions">
+                <button v-if="memoryState.enabled" type="button" class="employment-button"
+                  :aria-label="'编辑' + memoryLabels[entry.kind]" @click="memoryDraft = { kind: entry.kind, content: entry.content }">编辑</button>
+                <button type="button" class="employment-button" :disabled="memoryBusy"
+                  :aria-label="'删除' + memoryLabels[entry.kind]" @click="changeMemory(() => employmentApi.deleteMemory(entry.id))">删除</button>
+              </div>
+            </li>
+          </ul>
+          <p v-else>还没有保存的记忆。可以在对话里说「记住目标岗位：软件测试」。</p>
+          <form v-if="memoryDraft && memoryState.enabled" class="thread-form"
+            @submit.prevent="changeMemory(() => employmentApi.saveMemory(memoryDraft))">
+            <label>类别<select v-model="memoryDraft.kind">
+              <option v-for="(label, kind) in memoryLabels" :key="kind" :value="kind">{{ label }}</option>
+            </select></label>
+            <label>记忆内容<input v-model.trim="memoryDraft.content" maxlength="180" required /></label>
+            <div class="employment-actions">
+              <button class="employment-button" type="submit" :disabled="memoryBusy">保存记忆</button>
+              <button class="employment-button" type="button" @click="memoryDraft = null">取消编辑</button>
+            </div>
+          </form>
+          <div class="employment-actions">
+            <button v-if="memoryState.enabled && !memoryDraft" type="button" class="employment-button"
+              @click="memoryDraft = { kind: 'position', content: '' }">添加记忆</button>
+            <button v-if="memoryState.items.length && !clearMemory" type="button" class="employment-button"
+              @click="clearMemory = true">清空记忆</button>
+            <button v-if="clearMemory" type="button" class="employment-button danger-action" :disabled="memoryBusy"
+              @click="changeMemory(() => employmentApi.deleteMemory())">确认清空全部记忆</button>
+            <button v-if="clearMemory" type="button" class="employment-button" @click="clearMemory = false">取消清空</button>
+          </div>
+        </section>
       </dialog>
 
       <dialog v-if="platform.isAdmin" ref="skillDialog" class="employment-dialog" aria-labelledby="employment-skills-title"
@@ -476,6 +663,17 @@ onBeforeUnmount(() => {
             <section class="employment-answer">
               <div class="answer-author"><Sparkles :size="16" /><strong>{{ turn.skill.name || '就业指导' }}</strong></div>
               <p v-if="turn.answer">{{ turn.answer }}</p>
+              <div v-for="proposed in (turn.memory_proposal ? [turn.memory_proposal] : turn.memory_proposals || [])"
+                :key="proposed.kind" class="memory-card">
+                <strong>{{ memoryLabels[proposed.kind] }}</strong><p>{{ proposed.content }}</p>
+                <span v-if="memoryState.items.some((entry) => entry.kind === proposed.kind && entry.content === proposed.content)">已保存</span>
+                <button v-else-if="memoryState.enabled" type="button" class="employment-button" :disabled="memoryBusy"
+                  @click="confirmMemory(turn, proposed)">确认保存记忆</button>
+              </div>
+              <details v-if="turn.memory_used?.length">
+                <summary>本轮参考了求职记忆</summary>
+                <ul><li v-for="entry in turn.memory_used" :key="entry.id">{{ memoryLabels[entry.kind] }} · {{ entry.content }}</li></ul>
+              </details>
               <p v-if="turn.status === 'pending'" role="status">{{ turn.answer ? '正在补充指导建议…' : '正在调用就业工具…' }}</p>
               <template v-else-if="turn.status !== 'complete'">
                 <p role="status">这条回复未完成。</p>
@@ -594,6 +792,10 @@ onBeforeUnmount(() => {
 .history-filter { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: #fff; }
 .history-filter input { width: 100%; min-width: 0; border: 0; background: transparent; color: var(--ink); }
 .thread-items { flex: 1; min-height: 0; overflow-y: auto; }
+.thread-row { display: flex; align-items: center; gap: 3px; }
+.thread-row .thread-link { flex: 1; min-width: 0; }
+.thread-more { display: grid; place-items: center; width: 31px; height: 32px; flex-shrink: 0; border: 0; border-radius: 6px; color: var(--muted); background: transparent; }
+.thread-more:hover { background: #dbe7f5; }
 .thread-link, .employment-account {
   display: flex;
   align-items: center;
@@ -667,6 +869,17 @@ onBeforeUnmount(() => {
 .employment-dialog { width: min(92vw, 640px); max-height: min(88dvh, 670px); padding: 0; overflow: auto; border: 1px solid var(--line); border-radius: 15px; background: #fff; color: var(--ink); box-shadow: 0 24px 64px #172b4652; }
 .employment-dialog::backdrop { background: #182e4c66; }
 .employment-dialog-body { padding: clamp(13px, 3vw, 23px); }
+.thread-dialog { max-width: 435px; }
+.thread-form { display: grid; gap: 10px; margin: 8px 0; }
+.thread-form label:not(.memory-checkbox) { display: grid; gap: 4px; }
+.thread-form input:not([type='checkbox']), .thread-form select { min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; }
+.thread-form p, .thread-form ul { margin: 0; }
+.memory-checkbox { display: flex; align-items: center; gap: 7px; }
+.memory-list { display: grid; gap: 6px; padding: 0; list-style: none; }
+.memory-list li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+.memory-list li p { margin: 3px 0; }
+.memory-card { max-width: 480px; padding: 10px 13px; border: 1px solid var(--line); border-radius: 9px; background: #f6faff; }
+.danger-action { color: #9a2222; border-color: #efcece; }
 .dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 11px; }
 .dialog-heading h2 { font-size: 20px; margin: 0; }
 .tools-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }

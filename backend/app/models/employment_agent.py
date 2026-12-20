@@ -46,3 +46,26 @@ class EmploymentSkill(Base):
     slug: Mapped[str] = mapped_column(String(64))
     version: Mapped[int] = mapped_column(Integer, default=1)
     definition: Mapped[dict] = mapped_column(JSON)
+
+
+class EmploymentMemorySettings(Base):
+    __tablename__ = "employment_memory_settings"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    organization_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(default=True)
+
+
+class EmploymentMemory(Base):
+    __tablename__ = "employment_memories"
+    __table_args__ = (UniqueConstraint("user_id", "organization_id", "kind"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    organization_id: Mapped[int] = mapped_column(Integer, index=True)
+    kind: Mapped[str] = mapped_column(String(24))
+    content: Mapped[str] = mapped_column(String(180))
+    source_conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("employment_conversations.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
