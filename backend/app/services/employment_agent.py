@@ -18,6 +18,7 @@ from app.core.database import SessionLocal
 from app.models.employment_agent import EmploymentConversation, EmploymentTurn
 from app.models.entities import AnalysisRecord, JobProfile, User
 from app.services.ai_http import get_ai_session
+from app.services.employment_coaching import coaching_reply, update_coaching_facts
 from app.services.external_evidence import build_external_evidence
 from app.services.interview_engine import build_interview_prep
 from app.services.job_market import list_public_jobs
@@ -53,7 +54,7 @@ def public_label(value, limit=60):
 
 def infer_position(text):
     patterns = (
-        r"(?:想投|打算投|求职方向[是为]?|目标岗位[是为]?)[：: ]*([^，。！？?,!\n]{2,30})",
+        r"(?:想投|打算投|改投|想应聘|换成|换到|求职方向[是为]?|目标岗位[是为]?)[：: ]*([^，。！？?,!\n]{2,30})",
         r"(?:查一下|查询|找一下|了解一下|应聘)[：: ]*([^，。！？?,!\n]{2,30})",
         r"^([^，。！？?,!\n]{2,25}?)(?:这个岗位|岗位要求|招聘要求|需要什么|好找吗)",
     )
@@ -77,6 +78,8 @@ def select_skill(skills, explicit, text, context, previous):
     if hits:
         return chosen
     previous_slug = previous.skill_snapshot.get("slug") if previous else None
+    if context.get("record_id") and re.search(r"继续|这段经历|上面补充|写成一句|合成一条", text):
+        return BUILTIN_SKILLS[1]
     return next((skill for skill in skills if skill["slug"] == previous_slug),
                 BUILTIN_SKILLS[1] if context.get("record_id") else BUILTIN_SKILLS[0])
 
@@ -96,6 +99,31 @@ def clean_url(value):
         return value if parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username else ""
     except ValueError:
         return ""
+
+
+def useful_search_title(title, position=""):
+    if not title or re.search(r"题库|模拟试题|考试真题|岗位实务.*答案|练习题|刷题", title):
+        return False
+    core = re.sub(r"(?:工程师|技术员|专员|助理|操作员|岗位|人员|实习生)+$", "", position).casefold()
+    core = re.sub(r"\s+", "", core)
+    title_text = re.sub(r"\s+", "", title.casefold())
+    if not core or core in title_text:
+        return True
+    chinese = re.findall(r"[\u3400-\u9fff]+", core)
+    distinctive = {word[i:i + 2] for word in chinese for i in range(len(word) - 1)}
+    distinctive -= {"高级", "初级", "专业", "相关", "技术", "管理", "工作", "工程"}
+    if distinctive:
+        return sum(term in title_text for term in distinctive) >= min(2, len(distinctive))
+    words = set(re.findall(r"[a-z0-9+#]{2,}", position.casefold()))
+    return not words or words.issubset(set(re.findall(r"[a-z0-9+#]{2,}", title.casefold())))
+
+
+def public_source_type(title):
+    if re.search(r"招聘|招录|招募|vacanc|hiring|careers", title, re.I):
+        return "公开招聘线索"
+    if re.search(r"职业标准|技能等级标准|职业技能标准", title):
+        return "职业标准资料"
+    return "相关岗位资料"
 
 
 def search_web(position, region):
@@ -118,9 +146,10 @@ def search_web(position, region):
         return {"status": "unavailable", "items": []}
     items = [{"title": str(row.get("title", ""))[:150], "url": clean_url(row.get("url", "")),
               "snippet": re.sub(r"<[^>]+>", "", str(row.get("description", "")))[:320],
-              "type": "公开搜索摘要", "checked_at": utc_now().date().isoformat()} for row in rows[:5]]
-    items = [item for item in items if item["url"] and item["title"]]
-    return {"status": "ok" if items else "empty", "items": items}
+              "type": public_source_type(str(row.get("title", ""))), "checked_at": utc_now().date().isoformat()}
+             for row in rows]
+    items = [item for item in items if item["url"] and useful_search_title(item["title"], position)]
+    return {"status": "ok" if items else "empty", "items": items[:5]}
 
 
 def search_with_qwen(position, region):
@@ -155,18 +184,19 @@ def search_with_qwen(position, region):
                     continue
                 frame = json.loads(line[5:])
                 rows = (frame.get("output", {}).get("search_info") or {}).get("search_results") or []
+                rows = [row for row in rows if useful_search_title(str(row.get("title") or ""), position)]
                 if rows:
                     break
     except (requests.RequestException, ValueError, AttributeError, TypeError):
         return {"status": "unavailable", "items": []}
     items = []
-    for row in rows[:5]:
+    for row in rows:
         url = clean_url(row.get("url") or row.get("link") or "")
         title = str(row.get("title") or "").strip()
         if url and title and not any(item["url"] == url for item in items):
             items.append({"title": title[:150], "url": url, "snippet": str(row.get("snippet") or "")[:320],
-                          "type": "公开搜索来源", "checked_at": utc_now().date().isoformat()})
-    return {"status": "ok" if items else "empty", "items": items}
+                          "type": public_source_type(title), "checked_at": utc_now().date().isoformat()})
+    return {"status": "ok" if items else "empty", "items": items[:5]}
 
 
 def make_mcp_server(user_id, org_id, context, allowed):
@@ -223,9 +253,17 @@ def make_mcp_server(user_id, org_id, context, allowed):
                 return {"status": "missing_record"}
             sections = loads(row.sections_json, {})
             match = loads(row.match_result_json, {})
+            preview = sections.get("_rewrite_preview") or {}
+            original = next((item.get("original", "") for item in preview.get("items", [])
+                             if item.get("section") == "实习/项目" and item.get("original")), "")
+            if not original:
+                original = next((line for key in ("projects", "internship") for line in sections.get(key, [])
+                                 if isinstance(line, str) and 10 <= len(line) <= 140
+                                 and re.search(r"负责|参与|协助|独立", line)), "")
             result = {"status": "ok", "record_id": row.id, "score": row.total_score,
                     "position": row.target_position, "diagnosis": loads(row.diagnosis_json, [])[:4],
                     "suggestions": loads(row.suggestions_json, [])[:4],
+                    "original": original,
                     "missing_skills": (match.get("missing_keywords") or [])[:5],
                     "external": build_external_evidence({"sections": sections, "parse_quality": sections.get("_parse_quality")})}
             if context.get("jd"):
@@ -299,7 +337,7 @@ async def gather_evidence(user_id, org_id, context, skill):
     return evidence
 
 
-def local_answer(evidence, context, message):
+def local_answer(evidence, context, message, coaching=None):
     position = context.get("position") or ""
     parts = []
     job = evidence.get("search_jobs", {})
@@ -308,6 +346,9 @@ def local_answer(evidence, context, message):
     compare = evidence.get("compare_versions", {})
     if position:
         parts.append(f"当前目标岗位为「{position}」。")
+    if coaching and coaching["facts"]:
+        parts.append(coaching_reply(diagnosis.get("original", ""), coaching["facts"], coaching["changes"], message))
+        return "\n\n".join(parts)
     if job.get("items"):
         parts.append("岗位库依据\n" + "\n".join(
             f"• {row['title']}（{row['type']}）\n  " + (
@@ -315,22 +356,28 @@ def local_answer(evidence, context, message):
             ) for row in job["items"][:3]
         ))
     if web.get("items"):
-        parts.append("找到公开招聘线索，具体条件请以原页面为准。\n" + "\n".join(
-            f"• {row['title']}\n  {row['snippet']}" for row in web["items"][:3]
+        parts.append("找到相关公开来源。在招情况和任职条件请以发布方原页面为准。\n" + "\n".join(
+            f"• {row['title']}（{row['type']}）" + (f"\n  {row['snippet']}" if row["snippet"] else "")
+            for row in web["items"][:3]
         ))
     elif web.get("status") in {"unconfigured", "unavailable", "empty"}:
         parts.append("岗位库依据不足，本轮未能补到公开招聘资料。可以补充地区或贴出招聘要求，我会按你提供的内容继续。")
     if diagnosis.get("status") == "ok":
         parts.append(f"已读取你的简历诊断，原记录评分 {diagnosis['score']:.1f} 分。")
-        issues = [line for line in diagnosis["diagnosis"] if isinstance(line, str) and line]
-        if issues:
-            parts.append("原诊断重点\n" + "\n".join(f"• {line}" for line in issues[:3]))
-        tips = [line for line in diagnosis["suggestions"] if isinstance(line, str) and line]
-        if tips:
-            parts.append("可先修改\n" + "\n".join(f"• {line}" for line in tips[:3]))
-        if diagnosis.get("missing_skills"):
-            parts.append("待确认技能为 " + "、".join(diagnosis["missing_skills"]) + "。可补充实际项目里的操作和成果。")
-        parts.append("选一段最接近岗位的实习或实训，说明你用过什么工具、独立负责哪一步、留下什么记录。手头有真实统计时，可补任务量、覆盖范围或耗时。")
+        if position and diagnosis["position"] and position != diagnosis["position"]:
+            parts.append(f"这条诊断来自「{diagnosis['position']}」的分析记录。")
+        if coaching:
+            parts.append(coaching_reply(diagnosis.get("original", ""), [], [], message))
+        else:
+            issues = [line for line in diagnosis["diagnosis"] if isinstance(line, str) and line]
+            if issues:
+                parts.append("原诊断重点\n" + "\n".join(f"• {line}" for line in issues[:3]))
+            tips = [line for line in diagnosis["suggestions"] if isinstance(line, str) and line]
+            if tips:
+                parts.append("可先修改\n" + "\n".join(f"• {line}" for line in tips[:3]))
+            if diagnosis.get("missing_skills"):
+                parts.append("待确认技能为 " + "、".join(diagnosis["missing_skills"]) + "。可补充实际项目里的操作和成果。")
+            parts.append("选一段最接近岗位的实习或实训，说明你用过什么工具、独立负责哪一步、留下什么记录。手头有真实统计时，可补任务量、覆盖范围或耗时。")
     elif diagnosis.get("status") == "missing_record":
         parts.append("请关联一份已分析的简历，我就能基于记录解释扣分、追问证据并给出修改建议。")
     if compare.get("status") == "ok":
@@ -418,14 +465,26 @@ async def run_turn(turn_id, attempt):
             return
         user_id, org_id = user.id, conversation.organization_id
         context, skill, message = dict(turn.context), turn.skill_snapshot, turn.user_text
-    context["position"] = infer_position(message) or public_label(context.get("position"))
+    original_position = public_label(context.get("position"))
+    context["position"] = infer_position(message) or original_position
+    if context["position"] != original_position:
+        context.pop("jd", None)
     context["region"] = public_label(context.get("region"), 30)
     jd = re.search(r"(?:招聘要求|JD|任职要求)[：:]\s*(.{4,1600})", message, re.I | re.S)
     if jd:
         context["jd"] = jd[1]
     try:
         evidence = await gather_evidence(user_id, org_id, context, skill)
-        answer = local_answer(evidence, context, message)
+        coaching = None
+        if skill["slug"] == "resume-review" and evidence.get("read_diagnosis", {}).get("status") == "ok":
+            facts = context.get("coaching_facts") or []
+            changes = []
+            if context.get("coaching_active") or re.match(r"^\s*我(?:用|负责|独立|完成|做过|参与)", message):
+                facts, changes = update_coaching_facts(message, facts)
+            context["coaching_facts"] = facts
+            context["coaching_active"] = True
+            coaching = {"facts": facts, "changes": changes}
+        answer = local_answer(evidence, context, message, coaching)
         visible_evidence = {tool: {key: value for key, value in result.items() if key != "external"}
                             for tool, result in evidence.items()}
         await anyio.to_thread.run_sync(persist_turn, turn_id, attempt,
@@ -434,7 +493,9 @@ async def run_turn(turn_id, attempt):
         def publish_delta(text):
             persist_turn(turn_id, attempt, {"answer": answer + "\n\n下一步建议\n" + text})
 
-        extra = await anyio.to_thread.run_sync(partial(enhance_answer, evidence, skill, publish_delta))
+        extra = ""
+        if coaching is None and skill["slug"] != "job-search":
+            extra = await anyio.to_thread.run_sync(partial(enhance_answer, evidence, skill, publish_delta))
         if extra:
             answer += "\n\n下一步建议\n" + extra
         if skill.get("instructions"):

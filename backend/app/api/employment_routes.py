@@ -150,6 +150,11 @@ def create_turn(
     for key in ("record_id", "compare_record_id", "position", "region"):
         if key in payload.model_fields_set:
             context[key] = getattr(payload, key)
+    if previous and previous.context.get("record_id") != context.get("record_id"):
+        context.pop("coaching_active", None)
+        context.pop("coaching_facts", None)
+    if previous and previous.context.get("position") != context.get("position"):
+        context.pop("jd", None)
     if any(
         value and not scope_records(db.query(AnalysisRecord), actor).filter(AnalysisRecord.id == value).first()
         for value in (context.get("record_id"), context.get("compare_record_id"))

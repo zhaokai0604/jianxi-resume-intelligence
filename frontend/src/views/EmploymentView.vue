@@ -71,6 +71,7 @@ const emptySkill = () => ({ slug: '', name: '', description: '', instructions: '
 const skillForm = ref(emptySkill())
 let requestGeneration = 0
 let pollTimer
+let submittedPosition
 const mobileLayout = window.matchMedia('(max-width: 760px)')
 
 function closeHistory(restoreFocus = false) {
@@ -159,9 +160,11 @@ async function refreshThread(id, generation, initial = false) {
   if (generation !== requestGeneration) return
   const list = messageList.value
   const following = initial || !list || list.scrollHeight - list.scrollTop - list.clientHeight < 100
+  const previousPosition = current.value?.turns.at(-1)?.context?.position
+  const lastTurn = thread.turns.at(-1)
   current.value = thread
   if (initial) restoreSettings(thread)
-  if (thread.turns.at(-1)?.status === 'pending') {
+  if (lastTurn?.status === 'pending') {
     clearTimeout(pollTimer)
     pollTimer = setTimeout(async () => {
       try {
@@ -170,8 +173,9 @@ async function refreshThread(id, generation, initial = false) {
         if (generation === requestGeneration) showError(error)
       }
     }, 900)
-  } else if (thread.turns.at(-1)?.context?.position && !position.value) {
-    position.value = thread.turns.at(-1).context.position
+  } else if (lastTurn?.context?.position) {
+    const sentPosition = submittedPosition?.id === id ? submittedPosition.position : previousPosition
+    if (!position.value || position.value === sentPosition) position.value = lastTurn.context.position
   }
   await nextTick()
   if (following && messageList.value) messageList.value.scrollTop = messageList.value.scrollHeight
@@ -225,6 +229,7 @@ async function send() {
       attemptPayload = { context, key: requestId() }
       attemptConversation = id
     }
+    submittedPosition = { id, position: context.position }
     await employmentApi.send(id, { ...context, request_key: attemptPayload.key })
     attemptPayload = null
     if (generation !== requestGeneration) return
