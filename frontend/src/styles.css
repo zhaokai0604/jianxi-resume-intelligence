@@ -6,29 +6,29 @@
 
 :root {
   color-scheme: light;
-  --bg: #f0f2f8;
+  --bg: #f1f5f9;
   --surface: #ffffff;
-  --surface-soft: #f8f9fc;
-  --surface-tint: #eef0fb;
-  --ink: #111827;
-  --muted: #6b7280;
+  --surface-soft: #f7faff;
+  --surface-tint: #eaf2fb;
+  --ink: #172a3d;
+  --muted: #52677c;
   --subtle: #9ca3af;
-  --line: #e5e7eb;
-  --line-strong: #d1d5db;
-  --primary: #4f46e5;
-  --primary-dark: #3730a3;
-  --primary-soft: #eef2ff;
-  --accent: #6366f1;
-  --accent-light: #a5b4fc;
-  --accent-dark: #4338ca;
+  --line: #dbe5ef;
+  --line-strong: #bacbde;
+  --primary: #245c9f;
+  --primary-dark: #184578;
+  --primary-soft: #e9f2ff;
+  --accent: #2c669e;
+  --accent-light: #9fc3ec;
+  --accent-dark: #23558c;
   --warning: #f59e0b;
   --danger: #ef4444;
   --danger-soft: #fef2f2;
-  --sidebar-bg: #0f1117;
-  --sidebar-surface: #1a1d27;
-  --sidebar-border: #262a35;
-  --sidebar-text: #9ca3af;
-  --sidebar-text-bright: #f3f4f6;
+  --sidebar-bg: #182d44;
+  --sidebar-surface: #253e59;
+  --sidebar-border: #29435f;
+  --sidebar-text: #bdccdf;
+  --sidebar-text-bright: #f4f8ff;
   --shadow-sm: 0 1px 2px rgb(17 24 39 / 4%), 0 2px 8px rgb(17 24 39 / 4%);
   --shadow-md: 0 4px 16px rgb(17 24 39 / 7%), 0 8px 24px rgb(17 24 39 / 5%);
   --shadow-lg: 0 12px 40px rgb(17 24 39 / 12%);
@@ -48,8 +48,7 @@
 body {
   margin: 0;
   background:
-    radial-gradient(ellipse 70% 50% at 80% -20%, rgb(99 102 241 / 8%), transparent),
-    radial-gradient(ellipse 50% 40% at 0% 100%, rgb(79 70 229 / 5%), transparent),
+    radial-gradient(ellipse 65% 45% at 80% -14%, rgb(62 114 166 / 9%), transparent),
     var(--bg);
   color: var(--ink);
   -webkit-font-smoothing: antialiased;
@@ -71,7 +70,7 @@ button:focus-visible,
 a:focus-visible,
 input:focus-visible,
 textarea:focus-visible {
-  outline: 3px solid rgb(99 102 241 / 35%);
+  outline: 3px solid rgb(44 102 158 / 40%);
   outline-offset: 2px;
 }
 
@@ -127,6 +126,32 @@ textarea:focus-visible {
 .sidebar-status {
   flex-shrink: 0;
 }
+
+.workspace-home-link, .workspace-nav .side-nav a, .workspace-account, .workspace-settings {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--sidebar-text-bright);
+  background: transparent;
+  text-decoration: none;
+  font-size: 13px;
+}
+
+.workspace-home-link { border-color: #496985; background: #284766; font-weight: 700; }
+.workspace-home-link:hover, .workspace-nav .side-nav a:hover, .workspace-account:hover, .workspace-settings:hover {
+  background: #355776;
+}
+.workspace-nav { gap: 8px; }
+.workspace-nav .sidebar-label { padding: 8px 7px; cursor: pointer; color: #c6d8eb; }
+.workspace-nav .side-nav a { color: #d1deec; min-height: 36px; }
+.workspace-nav .side-nav a.active { border-color: #52789e; background: #345b84; color: #fff; font-weight: 700; }
+.workspace-account-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; padding-top: 8px; border-top: 1px solid var(--sidebar-border); }
+.workspace-account, .workspace-settings { border-color: var(--sidebar-border); background: var(--sidebar-surface); }
+.workspace-account { text-align: left; }
 
 .app-main {
   min-width: 0;
@@ -366,7 +391,7 @@ textarea:focus-visible {
 
 .workspace-topbar-copy h2 {
   margin: 4px 0 0;
-  font-size: 26px;
+  font-size: clamp(23px, 3vw, 31px);
   font-weight: 800;
   line-height: 1.15;
   letter-spacing: -0.025em;

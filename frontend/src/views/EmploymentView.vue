@@ -10,6 +10,7 @@ import { analyzeResume, employmentApi, fetchHistory, fetchHistoryStatus } from '
 import brandLogo from '../assets/jianxi-logo.png'
 import beianBadge from '../assets/beian-badge.png'
 import { usePlatform } from '../stores/platform'
+import { visibleWorkspaceGroups } from '../workspaceNavigation'
 
 const platform = usePlatform()
 const router = useRouter()
@@ -36,6 +37,7 @@ const historyButton = ref(null)
 const historyCloseButton = ref(null)
 const toolsDialog = ref(null)
 const skillDialog = ref(null)
+const skillNotice = ref('')
 const memoryDialog = ref(null)
 const threadDialog = ref(null)
 const memoryState = ref({ enabled: false, items: [] })
@@ -53,6 +55,9 @@ const linkedMemories = computed(() => memoryState.value.items.filter(
   (entry) => entry.source_conversation_id === threadAction.value?.entry.id,
 ))
 const composer = ref(null)
+const threadLoading = ref(false)
+const threadLoadError = ref('')
+const profileLoading = ref(false)
 const toolLabels = {
   search_jobs: '查岗位知识库',
   search_public_jobs: '联网查公开岗位',
@@ -61,21 +66,12 @@ const toolLabels = {
   prepare_interview: '生成面试题',
 }
 const starters = [
-  { icon: BriefcaseBusiness, label: '了解岗位', prompt: '我想投设备维修，应该准备什么？' },
-  { icon: FileText, label: '诊断简历', prompt: '根据我的简历找出最该补充的经历。' },
-  { icon: GraduationCap, label: '练习面试', prompt: '我想练习目标岗位的面试。' },
+  { icon: BriefcaseBusiness, label: '了解岗位', detail: '查任职要求和公开来源', prompt: '我想投设备维修，应该准备什么？' },
+  { icon: FileText, label: '诊断简历', detail: '定位经历缺口，给出改写建议', prompt: '根据我的简历找出最该补充的经历。', needsResume: true },
+  { icon: GraduationCap, label: '练习面试', detail: '按目标岗位生成练习题', prompt: '我想练习目标岗位的面试。' },
 ]
-const tools = [
-  { heading: '分析与资料', entries: [
-    ['workspace-analyze', '单份分析'], ['workspace-batch', '批量分析'], ['workspace-resumes', '简历空间'],
-    ['workspace-jobs', '岗位库'], ['workspace-interview', '面试训练'],
-  ] },
-  { heading: '结果与进度', entries: [
-    ['workspace-reports', '报告中心'], ['workspace-tasks', '任务中心'], ['dashboard', '数据概览'],
-  ] },
-]
-const teacherTools = [['teacher-dashboard', '数据看板'], ['teacher-classes', '班级分析'], ['teacher-records', '学生概览']]
-const adminTools = [['admin-users', '用户管理'], ['admin-jobs', '岗位模板'], ['admin-system', '系统管理']]
+const tools = computed(() => visibleWorkspaceGroups(platform))
+const accountId = computed(() => platform.auth.authenticated ? platform.auth.user?.id ?? platform.auth.user?.username : null)
 const filteredConversations = computed(() => {
   const query = historySearch.value.trim().toLowerCase()
   return conversations.value.filter((entry) => entry.title.toLowerCase().includes(query))
@@ -86,6 +82,8 @@ const latest = computed(() => current.value?.turns.at(-1))
 const emptySkill = () => ({ slug: '', name: '', description: '', instructions: '', keywords: [], tools: [], enabled: true })
 const skillForm = ref(emptySkill())
 let requestGeneration = 0
+let profileGeneration = 0
+let pendingStarter
 let pollTimer
 let submittedPosition
 const mobileLayout = window.matchMedia('(max-width: 760px)')
@@ -105,14 +103,20 @@ function handleLayoutChange(event) {
   if (!event.matches) closeHistory()
 }
 
-function startWith(prompt) {
+function startWith(prompt, needsResume = false) {
   if (!platform.auth.authenticated) {
+    pendingStarter = { prompt, needsResume }
     closeHistory()
     void platform.openAuthPanel('login', false)
     return
   }
   draft.value = prompt
-  composer.value?.focus()
+  if (needsResume && !recordId.value) {
+    showContext.value = true
+    void nextTick(() => document.getElementById('employment-record-picker')?.focus())
+  } else {
+    composer.value?.focus()
+  }
 }
 
 function sendShortcut(event) {
@@ -144,34 +148,46 @@ async function refreshSidebar() {
   conversations.value = await employmentApi.conversations()
 }
 
-async function initialize() {
+async function loadThread() {
   const generation = ++requestGeneration
+  const id = Number(route.params.conversationId)
   clearTimeout(pollTimer)
   current.value = null
+  threadLoadError.value = ''
   restoreSettings(null)
-  if (!platform.auth.authenticated) {
-    conversations.value = []
-    skills.value = []
-    resumes.value = []
-    memoryState.value = { enabled: false, items: [] }
-    return
-  }
+  threadLoading.value = Boolean(accountId.value && id)
+  if (!threadLoading.value) return
   try {
-    const [threads, definitions, records, memory] = await Promise.all([
-      employmentApi.conversations(), employmentApi.skills(), fetchHistory({ limit: 100, includeTotal: false }),
-      employmentApi.memories(),
-    ])
-    if (generation !== requestGeneration) return
-    conversations.value = threads
-    skills.value = definitions
-    resumes.value = readyRecords(records)
-    memoryState.value = memory
-    if (route.params.conversationId) {
-      await refreshThread(Number(route.params.conversationId), generation, true)
-    }
+    await refreshThread(id, generation, true)
   } catch (error) {
-    if (generation === requestGeneration) showError(error)
+    if (generation === requestGeneration) threadLoadError.value = error.message
+  } finally {
+    if (generation === requestGeneration) threadLoading.value = false
   }
+}
+
+async function loadWorkspace() {
+  const generation = ++profileGeneration
+  conversations.value = []
+  skills.value = []
+  resumes.value = []
+  memoryState.value = { enabled: false, items: [] }
+  profileLoading.value = Boolean(accountId.value)
+  if (!accountId.value) return
+  const responses = await Promise.allSettled([
+    employmentApi.conversations(), employmentApi.skills(),
+    fetchHistory({ limit: 100, includeTotal: false }), employmentApi.memories(),
+  ])
+  if (generation !== profileGeneration) return
+  const [threads, definitions, records, memory] = responses
+  if (threads.status === 'fulfilled') conversations.value = threads.value
+  if (definitions.status === 'fulfilled') skills.value = definitions.value
+  if (records.status === 'fulfilled') resumes.value = readyRecords(records.value)
+  if (memory.status === 'fulfilled') memoryState.value = memory.value
+  if (responses.some((response) => response.status === 'rejected')) {
+    notice.value = '部分资料暂时没加载成功。可以继续对话，或刷新页面重试。'
+  }
+  profileLoading.value = false
 }
 
 async function openThreadActions(entry) {
@@ -284,6 +300,7 @@ async function refreshThread(id, generation, initial = false) {
 
 async function createConversation() {
   const item = await employmentApi.create()
+  conversations.value = [item, ...conversations.value]
   await router.push({ name: 'employment', params: { conversationId: item.id } })
   return item.id
 }
@@ -316,7 +333,7 @@ let attemptPayload
 let attemptConversation
 async function send() {
   const text = draft.value.trim()
-  if (!text || busy.value || uploadBusy.value || latest.value?.status === 'pending') return
+  if (!text || busy.value || uploadBusy.value || threadLoading.value || threadLoadError.value || latest.value?.status === 'pending') return
   busy.value = true
   notice.value = ''
   const context = {
@@ -394,13 +411,13 @@ async function upload(event) {
 }
 
 async function importSkill() {
-  notice.value = ''
+  skillNotice.value = ''
   try {
     skillForm.value = await employmentApi.previewSkill(importText.value)
     importText.value = ''
-    notice.value = '定义已校验，保存后应用。'
+    skillNotice.value = '定义已校验，保存后应用。'
   } catch (error) {
-    showError(error)
+    skillNotice.value = error.message
   }
 }
 
@@ -411,14 +428,14 @@ function editSkill(skill) {
 }
 
 async function saveSkill() {
-  notice.value = ''
+  skillNotice.value = ''
   try {
     const skill = await employmentApi.saveSkill(skillForm.value)
     editSkill(skill)
     skills.value = await employmentApi.skills()
-    notice.value = '技能已保存。'
+    skillNotice.value = '技能已保存。'
   } catch (error) {
-    showError(error)
+    skillNotice.value = error.message
   }
 }
 
@@ -427,19 +444,28 @@ function sources(turn) {
     .filter((item) => item.url)
 }
 
-watch(() => [platform.auth.authenticated, route.params.conversationId], () => {
+watch([accountId, () => route.params.conversationId], () => {
   if (!busy.value) draft.value = ''
   closeHistory()
   showContext.value = false
   notice.value = ''
   if (!platform.auth.authenticated) skillDialog.value?.close()
   if (!platform.auth.authenticated) memoryDialog.value?.close()
-  void initialize()
+  void loadThread()
+}, { immediate: true })
+watch(accountId, (id) => {
+  void loadWorkspace()
+  if (id && pendingStarter) {
+    const { prompt, needsResume } = pendingStarter
+    pendingStarter = null
+    if (prompt) void nextTick(() => startWith(prompt, needsResume))
+  }
 }, { immediate: true })
 onMounted(() => mobileLayout.addEventListener('change', handleLayoutChange))
 onBeforeUnmount(() => {
   mobileLayout.removeEventListener('change', handleLayoutChange)
   requestGeneration += 1
+  profileGeneration += 1
   clearTimeout(pollTimer)
 })
 </script>
@@ -474,7 +500,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <p v-if="!filteredConversations.length" class="thread-placeholder">
-          {{ historySearch ? '没有匹配的对话' : platform.auth.authenticated ? '还没有对话' : '登录后查看历史' }}
+          {{ profileLoading ? '正在加载历史…' : historySearch ? '没有匹配的对话' : platform.auth.authenticated ? '还没有对话' : '登录后查看历史' }}
         </p>
       </nav>
         <button v-if="platform.auth.authenticated" class="employment-account" type="button" @click="openMemory">
@@ -511,18 +537,17 @@ onBeforeUnmount(() => {
             <button class="employment-button" type="button" aria-label="关闭平台工具" @click="toolsDialog.close()"><X :size="18" /></button>
           </div>
           <nav class="tools-groups" aria-label="平台工具分类">
-            <section v-for="group in tools" :key="group.heading">
-              <h3>{{ group.heading }}</h3>
-              <RouterLink v-for="[name, label] in group.entries" :key="name" :to="{ name }">{{ label }}<ArrowRight :size="14" /></RouterLink>
-            </section>
-            <section v-if="platform.isTeacherOrAdmin">
-              <h3>教师指导</h3>
-              <RouterLink v-for="[name, label] in teacherTools" :key="name" :to="{ name }">{{ label }}<ArrowRight :size="14" /></RouterLink>
-            </section>
-            <section v-if="platform.isAdmin">
-              <h3>管理后台</h3>
-              <RouterLink v-for="[name, label] in adminTools" :key="name" :to="{ name }">{{ label }}<ArrowRight :size="14" /></RouterLink>
-              <button type="button" @click="toolsDialog.close(); skillDialog.showModal()"><Wrench :size="15" />技能管理</button>
+            <section v-for="group in tools" :key="group.id">
+              <h3>{{ group.label }}</h3>
+              <RouterLink v-for="entry in group.entries" :key="entry.route" :to="{ name: entry.route }"
+                :aria-label="entry.label">
+                <component :is="entry.icon" :size="17" />
+                <span><strong>{{ entry.label }}</strong><small v-if="entry.description">{{ entry.description }}</small></span>
+                <ArrowRight :size="14" />
+              </RouterLink>
+              <button v-if="group.id === 'admin'" type="button" @click="toolsDialog.close(); skillNotice = ''; skillDialog.showModal()">
+                <Wrench :size="15" />技能管理
+              </button>
             </section>
           </nav>
           <button class="employment-button tool-settings" type="button" @click="toolsDialog.close(); platform.openSettingsPanel()">
@@ -616,7 +641,7 @@ onBeforeUnmount(() => {
           <h2 id="employment-skills-title">技能管理</h2>
           <button class="employment-button" type="button" aria-label="关闭技能管理" @click="skillDialog.close()"><X :size="18" /></button>
         </div>
-        <p v-if="notice" class="skill-notice" role="status">{{ notice }}</p>
+        <p v-if="skillNotice" class="skill-notice" role="status">{{ skillNotice }}</p>
         <div class="employment-actions">
           <button class="employment-button" type="button" @click="skillForm = emptySkill()">新建技能</button>
           <button v-for="skill in skills.filter((item) => !item.builtin)" :key="skill.slug"
@@ -644,14 +669,30 @@ onBeforeUnmount(() => {
       </dialog>
 
       <section ref="messageList" class="employment-messages" aria-label="对话内容">
-        <div v-if="!current?.turns.length" class="employment-welcome">
+        <div v-if="threadLoading || threadLoadError" class="employment-welcome employment-feedback">
+          <template v-if="threadLoading">
+            <span class="loading-mark" aria-hidden="true" />
+            <p role="status">正在打开对话…</p>
+          </template>
+          <template v-else>
+            <h2>暂时打不开这段对话</h2>
+            <p>{{ threadLoadError }}</p>
+            <div class="employment-actions">
+              <button type="button" class="employment-button" @click="loadThread">重新加载</button>
+              <RouterLink class="employment-button" :to="{ name: 'employment' }">回到对话首页</RouterLink>
+            </div>
+          </template>
+        </div>
+        <div v-else-if="!current?.turns.length" class="employment-welcome">
           <div class="welcome-icon"><Sparkles :size="25" stroke-width="1.8" /></div>
           <h2>{{ platform.auth.authenticated ? '今天想解决哪个求职问题？' : '从一个求职问题开始' }}</h2>
           <p>问岗位要求、诊断简历，或者为下一场面试做准备。</p>
           <div class="starter-grid">
-            <button v-for="example in starters" :key="example.label" type="button" @click="startWith(example.prompt)">
-              <component :is="example.icon" :size="18" />
-              <span>{{ example.label }}</span><ArrowRight :size="16" />
+            <button v-for="example in starters" :key="example.label" type="button"
+              :aria-label="example.label" @click="startWith(example.prompt, example.needsResume)">
+              <span class="starter-icon"><component :is="example.icon" :size="20" /></span>
+              <span class="starter-copy"><strong>{{ example.label }}</strong><small>{{ example.detail }}</small></span>
+              <ArrowRight class="starter-arrow" :size="16" />
             </button>
           </div>
           <button v-if="!platform.auth.authenticated" class="employment-primary" type="button"
@@ -694,12 +735,12 @@ onBeforeUnmount(() => {
           </article>
         </div>
       </section>
-      <div v-if="platform.auth.authenticated" class="composer-region">
+      <div v-if="platform.auth.authenticated && !threadLoadError" class="composer-region">
         <form class="employment-compose" @submit.prevent="send">
           <div v-if="showContext" class="employment-context">
             <label>目标岗位<input v-model.trim="position" maxlength="60" placeholder="填写任意岗位" /></label>
             <label>地区<input v-model.trim="region" maxlength="30" placeholder="可选" /></label>
-            <label>关联简历<select v-model="recordId"><option :value="null">未选择</option>
+            <label>关联简历<select id="employment-record-picker" v-model="recordId"><option :value="null">{{ resumes.length ? '请选择已有简历' : '暂无简历，可在下方上传' }}</option>
               <option v-for="record in resumes" :key="record.id" :value="record.id">{{ record.filename || '简历 ' + record.id }}</option>
             </select></label>
             <label>对比简历<select v-model="compareId"><option :value="null">未选择</option>
@@ -720,8 +761,8 @@ onBeforeUnmount(() => {
             </label>
             <button type="button" class="employment-button context-button" :aria-expanded="showContext"
               @click="showContext = !showContext">{{ recordId ? '已关联简历' : '岗位与简历' }}</button>
-            <button class="employment-primary send-button" type="submit"
-              :disabled="!draft.trim() || busy || uploadBusy || latest?.status === 'pending'"><ArrowUp :size="18" />发送</button>
+            <button class="employment-primary send-button" type="submit" title="发送（Ctrl / ⌘ + Enter）"
+              :disabled="!draft.trim() || busy || uploadBusy || threadLoading || latest?.status === 'pending'"><ArrowUp :size="18" />发送</button>
           </div>
           <div v-if="activeResume || position" class="composer-context" aria-label="当前对话依据">
             <span v-if="activeResume" :title="activeResume.filename"><FileText :size="13" />{{ activeResume.filename }}</span>
@@ -739,12 +780,12 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .employment-workbench {
-  --ink: #172940;
-  --muted: #526479;
-  --accent: #2359a2;
-  --line: #dce5ef;
+  --ink: #172a3d;
+  --muted: #52677c;
+  --accent: var(--primary);
+  --line: #dbe5ef;
   display: grid;
-  grid-template-columns: 252px minmax(0, 1fr);
+  grid-template-columns: 242px minmax(0, 1fr);
   height: 100dvh;
   min-height: 330px;
   background: #f9fbfd;
@@ -756,8 +797,8 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-height: 0;
   gap: 12px;
-  padding: 19px 13px 12px;
-  background: #eef3f8;
+  padding: 21px 14px 13px;
+  background: linear-gradient(180deg, #ecf3fa, #f4f7fb 55%);
   border-right: 1px solid var(--line);
 }
 .employment-brand {
@@ -768,7 +809,7 @@ onBeforeUnmount(() => {
   color: var(--ink);
   text-decoration: none;
 }
-.employment-brand img { border-radius: 9px; }
+.employment-brand img { border: 1px solid #dce7ef; border-radius: 11px; box-shadow: 0 2px 8px #294d7014; }
 .employment-brand span { display: grid; line-height: 1.45; }
 .employment-brand strong { font-size: 16px; }
 .employment-brand small { color: var(--muted); font-size: 12px; }
@@ -785,12 +826,12 @@ onBeforeUnmount(() => {
   border-radius: 9px;
   font-weight: 650;
 }
-.new-thread { justify-content: flex-start; }
-.new-thread:hover, .employment-primary:hover { background: #1a4a8c; }
+.new-thread { justify-content: flex-start; box-shadow: 0 4px 10px #163b661c; }
+.new-thread:hover, .employment-primary:hover { background: var(--primary-dark); }
 .history-heading { display: grid; gap: 8px; margin: 5px 2px 0; }
 .history-heading h2 { margin: 0; color: var(--muted); font-size: 12px; font-weight: 700; }
 .history-filter { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: #fff; }
-.history-filter input { width: 100%; min-width: 0; border: 0; background: transparent; color: var(--ink); }
+.history-filter input { width: 100%; min-width: 0; padding: 3px 2px; border: 0; background: transparent; color: var(--ink); font-size: 13px; }
 .thread-items { flex: 1; min-height: 0; overflow-y: auto; }
 .thread-row { display: flex; align-items: center; gap: 3px; }
 .thread-row .thread-link { flex: 1; min-width: 0; }
@@ -808,35 +849,44 @@ onBeforeUnmount(() => {
 }
 .thread-link svg, .employment-account svg { flex-shrink: 0; }
 .thread-link span, .employment-account span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.thread-link.router-link-exact-active, .thread-link:hover { background: #dbe7f5; }
+.thread-link.router-link-exact-active, .thread-link:hover { background: #deeafa; }
+.thread-link.router-link-exact-active { color: #16477f; font-weight: 700; }
 .thread-placeholder { margin: 5px 8px; color: var(--muted); font-size: 13px; }
 .employment-account { width: 100%; border: 1px solid var(--line); background: #f8fbff; text-align: left; }
 .history-toggle, .history-close, .history-backdrop { display: none; }
 
-.employment-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: #fff; }
-.employment-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px clamp(14px, 3vw, 32px); border-bottom: 1px solid #e8edf3; }
+.employment-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: #fbfdff; }
+.employment-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px clamp(14px, 3vw, 34px); border-bottom: 1px solid #e4ecf4; background: #fff; }
 .employment-header-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .employment-header h1 { font-size: 17px; white-space: nowrap; margin: 0; }
 .employment-header-title > span { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-left: 1px solid var(--line); padding-left: 11px; }
-.employment-button { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; color: #304963; background: #fff; font-size: 13px; }
+.employment-button { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; color: #304963; background: #fff; font-size: 13px; text-decoration: none; }
 .employment-button:hover, .employment-account:hover { background: #edf4fb; }
 .platform-tools { flex-shrink: 0; }
 .employment-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px clamp(12px, 4vw, 35px) 0; padding: 8px 11px; border-radius: 8px; background: #fff2dc; color: #68471c; }
 .employment-notice button { padding: 2px; border: 0; background: transparent; color: inherit; }
 
 .employment-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 14px clamp(16px, 5vw, 64px); }
-.employment-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100%; padding: clamp(20px, 7vh, 72px) 0 14px; gap: 14px; text-align: center; }
-.welcome-icon { display: grid; place-items: center; width: 52px; height: 52px; border: 1px solid #dce8f6; border-radius: 15px; color: var(--accent); background: #ecf4ff; }
-.employment-welcome h2 { margin: 0; font-size: clamp(21px, 4vw, 33px); line-height: 1.28; }
+.employment-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100%; padding: clamp(20px, 6vh, 68px) 0 14px; gap: 13px; text-align: center; }
+.welcome-icon { display: grid; place-items: center; width: 56px; height: 56px; border: 1px solid #dce8f6; border-radius: 17px; color: var(--accent); background: #e9f2ff; box-shadow: 0 6px 16px #194f8212; }
+.employment-welcome h2 { margin: 2px 0 0; font-size: clamp(21px, 4vw, 34px); line-height: 1.28; font-weight: 750; letter-spacing: -.02em; }
 .employment-welcome p { margin: 0; color: var(--muted); }
-.starter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; width: min(100%, 620px); margin: 5px 0; }
-.starter-grid button { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 48px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; background: #fafcff; color: #27435d; text-align: left; }
-.starter-grid button:hover { background: #eaf3ff; border-color: #b7cde9; }
-.starter-grid button svg:first-child { flex-shrink: 0; color: var(--accent); }
-.starter-grid button svg:last-child { margin-left: auto; color: var(--muted); }
+.starter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; width: min(100%, 742px); margin: 10px 0 5px; }
+.starter-grid button { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 74px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 13px; background: #fff; color: #233e59; text-align: left; box-shadow: 0 2px 4px #15314e06; transition: border-color 150ms, background 150ms, box-shadow 150ms; }
+.starter-grid button:hover { background: #f3f8ff; border-color: #a4c1e1; box-shadow: 0 5px 14px #194f8216; }
+.starter-icon { display: grid; place-items: center; width: 35px; height: 35px; flex-shrink: 0; border-radius: 10px; color: var(--accent); background: #eaf3ff; }
+.starter-grid button:nth-child(2) .starter-icon { color: #14635f; background: #e2f3ee; }
+.starter-grid button:nth-child(3) .starter-icon { color: #624594; background: #efeafa; }
+.starter-copy { display: grid; min-width: 0; gap: 3px; }
+.starter-copy strong { font-size: 14px; }
+.starter-copy small { color: var(--muted); font-size: 11px; line-height: 1.45; }
+.starter-arrow { margin-left: auto; flex-shrink: 0; color: #537395; }
+.loading-mark { width: 22px; height: 22px; border: 2px solid #c9dbee; border-right-color: var(--accent); border-radius: 50%; animation: employment-spin 800ms linear infinite; }
+@keyframes employment-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .loading-mark { animation: none; } }
 .message-column { width: min(100%, 785px); margin: 10px auto; }
 .employment-turn { margin-bottom: 28px; }
-.employment-user { width: fit-content; max-width: 86%; margin: 0 0 16px auto; background: #eaf2ff; padding: 9px 13px; border-radius: 13px 13px 4px 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.employment-user { width: fit-content; max-width: 86%; margin: 0 0 15px auto; background: #e9f2ff; border: 1px solid #dce9fb; padding: 9px 13px; border-radius: 14px 14px 4px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .employment-answer { overflow-wrap: anywhere; }
 .answer-author { display: flex; align-items: center; gap: 7px; color: #245288; }
 .employment-answer p { white-space: pre-wrap; line-height: 1.65; margin: 7px 0 12px; }
@@ -845,7 +895,7 @@ onBeforeUnmount(() => {
 .employment-answer ul { padding-left: 20px; }
 
 .composer-region { flex-shrink: 0; padding: 7px clamp(12px, 4vw, 52px) 5px; }
-.employment-compose { width: min(100%, 825px); margin: 0 auto; padding: 9px 11px; border: 1px solid #c8d7e9; border-radius: 15px; background: #fff; box-shadow: 0 7px 24px #173c6c12; }
+.employment-compose { width: min(100%, 800px); margin: 0 auto; padding: 10px 12px; border: 1px solid #c8d7e9; border-radius: 17px; background: #fff; box-shadow: 0 8px 24px #173c6c12; }
 .employment-compose:focus-within { border-color: #7da6d8; }
 .employment-compose > textarea { display: block; width: 100%; min-height: 52px; margin: 4px 0 8px; padding: 3px 4px; border: 0; resize: vertical; max-height: 22vh; background: transparent; color: var(--ink); }
 .compose-actions, .employment-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
@@ -883,9 +933,13 @@ onBeforeUnmount(() => {
 .dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 11px; }
 .dialog-heading h2 { font-size: 20px; margin: 0; }
 .tools-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
-.tools-groups section { display: flex; flex-direction: column; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; }
-.tools-groups h3 { margin: 0 0 4px; font-size: 12px; color: var(--muted); }
-.tools-groups a, .tools-groups button { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 6px; padding: 7px 5px; border: 0; border-radius: 6px; color: var(--ink); background: transparent; text-decoration: none; text-align: left; }
+.tools-groups section { display: flex; flex-direction: column; padding: 10px; border: 1px solid var(--line); border-radius: 11px; background: #f8fbfe; }
+.tools-groups h3 { margin: 0 0 5px; padding-left: 4px; font-size: 12px; color: var(--muted); }
+.tools-groups a, .tools-groups button { display: flex; align-items: center; width: 100%; gap: 7px; padding: 8px 4px; border: 0; border-radius: 7px; color: var(--ink); background: transparent; text-decoration: none; text-align: left; }
+.tools-groups a > svg { color: var(--accent); flex-shrink: 0; }
+.tools-groups a > svg:last-child { margin-left: auto; }
+.tools-groups a > span { display: grid; gap: 2px; min-width: 0; }
+.tools-groups a small { color: var(--muted); font-size: 11px; }
 .tools-groups button { justify-content: flex-start; }
 .tools-groups a:hover, .tools-groups button:hover { background: #edf4fb; }
 .tool-settings { margin-top: 11px; }
@@ -907,8 +961,12 @@ onBeforeUnmount(() => {
   .history-open .history-backdrop { display: block; position: fixed; inset: 0; z-index: 50; border: 0; background: #182e4c66; }
   .employment-header-title > span { display: none; }
   .employment-welcome { padding-top: 12px; gap: 10px; }
-  .starter-grid button { justify-content: center; font-size: 13px; padding: 7px 4px; }
-  .starter-grid button svg:last-child { display: none; }
+  .starter-grid { gap: 6px; }
+  .starter-grid button { align-items: flex-start; flex-direction: column; gap: 6px; min-height: 75px; padding: 8px 6px; }
+  .starter-icon { width: 29px; height: 29px; }
+  .starter-copy strong { font-size: 12px; }
+  .starter-copy small { display: none; }
+  .starter-arrow { display: none; }
   .composer-region { padding-inline: 8px; }
   .employment-compose { padding: 6px; }
   .compose-actions { gap: 4px; }
@@ -916,6 +974,7 @@ onBeforeUnmount(() => {
   .skill-picker { padding-left: 4px; }
   .send-button { font-size: 12px; padding-inline: 6px; }
 }
+@media (max-width: 480px) { .tools-groups { grid-template-columns: 1fr; } }
 @media (max-width: 370px) {
   .skill-picker > svg, .send-button > svg { display: none; }
 }

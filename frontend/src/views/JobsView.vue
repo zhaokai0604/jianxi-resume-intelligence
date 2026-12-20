@@ -1,10 +1,16 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { BriefcaseBusiness, ChevronDown, ChevronUp, RefreshCw, Sparkles, Trash2 } from 'lucide-vue-next'
+import { BriefcaseBusiness, ChevronDown, ChevronUp, Folder, RefreshCw, Sparkles, Trash2 } from 'lucide-vue-next'
 
 import { usePlatform } from '../stores/platform'
 
 const platform = usePlatform()
+const jobSection = ref('market')
+const jobSections = [
+  { id: 'market', label: '公开岗位', icon: BriefcaseBusiness },
+  { id: 'templates', label: '推荐模板', icon: Sparkles },
+  { id: 'saved', label: '我的岗位', icon: Folder },
+]
 const selectedPresetCategory = ref('全部')
 const selectedMarketCity = ref('全部')
 const selectedMarketCategory = ref('全部')
@@ -158,7 +164,13 @@ function getRequirementTags(job) {
 
 <template>
   <section class="jobs-stack">
-    <section class="panel preset-library-panel">
+    <nav class="job-section-switch" aria-label="岗位库分类">
+      <button v-for="section in jobSections" :key="section.id" type="button" :aria-pressed="jobSection === section.id"
+        @click="jobSection = section.id">
+        <component :is="section.icon" :size="16" />{{ section.label }}
+      </button>
+    </nav>
+    <section v-show="jobSection === 'templates'" class="panel preset-library-panel">
       <div class="panel-heading">
         <div>
           <h3>推荐岗位模板</h3>
@@ -205,7 +217,7 @@ function getRequirementTags(job) {
       <div v-else class="empty-inline">暂无系统岗位模板。</div>
     </section>
 
-    <section class="panel preset-library-panel">
+    <section v-show="jobSection === 'market'" class="panel preset-library-panel">
       <div class="panel-heading">
         <div>
           <h3>真实公开岗位库</h3>
@@ -327,7 +339,7 @@ function getRequirementTags(job) {
       <div v-else class="empty-inline">暂无符合条件的真实详情页岗位，试试切换筛选或清空关键词。</div>
     </section>
 
-    <section class="analysis-layout">
+    <section v-show="jobSection === 'saved'" class="analysis-layout">
       <form class="panel form-panel" @submit.prevent="platform.submitJobProfile">
         <div class="panel-heading">
           <div>
@@ -434,3 +446,33 @@ function getRequirementTags(job) {
     </section>
   </section>
 </template>
+
+<style scoped>
+.job-section-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.job-section-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 650;
+}
+.job-section-switch button:hover, .job-section-switch button[aria-pressed='true'] {
+  color: var(--primary-dark);
+  background: var(--primary-soft);
+}
+.job-section-switch button[aria-pressed='true'] { border-color: var(--line-strong); }
+</style>
