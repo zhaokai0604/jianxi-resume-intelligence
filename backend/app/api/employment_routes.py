@@ -1,0 +1,257 @@
+from datetime import timedelta
+from uuid import UUID
+
+import yaml
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.api.actor import ActorContext, resolve_actor, scope_records
+from app.core.database import get_db
+from app.models.employment_agent import EmploymentConversation, EmploymentSkill, EmploymentTurn
+from app.models.entities import AnalysisRecord
+from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, select_skill
+from app.services.rate_limit import check_rate_limit
+from app.utils.time import utc_now
+
+router = APIRouter(prefix="/employment")
+LEASE = timedelta(minutes=3)
+
+
+class TurnInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    request_key: UUID
+    text: str = Field(min_length=1, max_length=4000)
+    record_id: int | None = Field(default=None, gt=0)
+    compare_record_id: int | None = Field(default=None, gt=0)
+    position: str | None = Field(default=None, max_length=60)
+    region: str | None = Field(default=None, max_length=30)
+    skill: str | None = Field(default=None, max_length=64)
+
+
+class SkillInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    slug: str = Field(pattern=r"^[a-z][a-z0-9-]{1,63}$")
+    name: str = Field(min_length=1, max_length=50)
+    description: str = Field(min_length=1, max_length=180)
+    keywords: list[str] = Field(default_factory=list, max_length=12)
+    instructions: str = Field(default="", max_length=1000)
+    tools: list[str] = Field(min_length=1, max_length=5)
+    enabled: bool = True
+
+    @field_validator("tools")
+    @classmethod
+    def validate_tools(cls, value):
+        if len(set(value)) != len(value) or set(value) - TOOL_NAMES:
+            raise ValueError("请选择已有的 MCP 工具，且每项只能选一次")
+        return value
+
+    @field_validator("keywords")
+    @classmethod
+    def validate_keywords(cls, value):
+        if any(not keyword.strip() or len(keyword) > 24 for keyword in value):
+            raise ValueError("每个触发词须为 1–24 个字符")
+        return [keyword.strip() for keyword in value]
+
+
+class SkillImport(BaseModel):
+    definition: str = Field(min_length=1, max_length=6000)
+
+
+def signed_in(request: Request, db: Session = Depends(get_db)) -> ActorContext:
+    actor = resolve_actor(request, db)
+    if actor.is_guest:
+        raise HTTPException(401, "请登录后使用就业对话")
+    return actor
+
+
+def find_conversation(db, actor, conversation_id):
+    item = db.scalar(select(EmploymentConversation).where(
+        EmploymentConversation.id == conversation_id,
+        EmploymentConversation.user_id == actor.user.id,
+        EmploymentConversation.organization_id == actor.organization_id,
+    ))
+    if item is None:
+        raise HTTPException(404, "会话不存在")
+    return item
+
+
+def active_skills(db, actor):
+    custom = db.scalars(select(EmploymentSkill).where(
+        EmploymentSkill.organization_id == actor.organization_id
+    ).order_by(EmploymentSkill.id)).all()
+    return [*BUILTIN_SKILLS, *(
+        {**row.definition, "version": row.version, "builtin": False}
+        for row in custom if row.definition.get("enabled")
+    )]
+
+
+def turn_payload(row, now=None):
+    status = row.status
+    if status == "pending" and row.updated_at < (now or utc_now()) - LEASE:
+        status = "interrupted"
+    return {
+        "id": row.id, "request_key": row.request_key, "text": row.user_text,
+        "answer": row.answer, "status": status, "context": row.context,
+        "skill": {key: row.skill_snapshot.get(key) for key in ("slug", "name", "version")},
+        "evidence": row.evidence,
+    }
+
+
+@router.get("/conversations")
+def list_conversations(actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    rows = db.scalars(select(EmploymentConversation).where(
+        EmploymentConversation.user_id == actor.user.id,
+        EmploymentConversation.organization_id == actor.organization_id,
+    ).order_by(EmploymentConversation.updated_at.desc(), EmploymentConversation.id.desc()).limit(100))
+    return [{"id": row.id, "title": row.title, "updated_at": row.updated_at} for row in rows]
+
+
+@router.post("/conversations", status_code=201)
+def new_conversation(actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    row = EmploymentConversation(user_id=actor.user.id, organization_id=actor.organization_id)
+    db.add(row)
+    db.commit()
+    return {"id": row.id, "title": row.title}
+
+
+@router.get("/conversations/{conversation_id}")
+def read_conversation(conversation_id: int, actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    item = find_conversation(db, actor, conversation_id)
+    rows = db.scalars(select(EmploymentTurn).where(
+        EmploymentTurn.conversation_id == item.id
+    ).order_by(EmploymentTurn.id.desc()).limit(100)).all()
+    return {"id": item.id, "title": item.title, "turns": [turn_payload(row) for row in reversed(rows)]}
+
+
+@router.post("/conversations/{conversation_id}/turns", status_code=202)
+def create_turn(
+    conversation_id: int, payload: TurnInput, tasks: BackgroundTasks,
+    actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db),
+):
+    item = find_conversation(db, actor, conversation_id)
+    previous = db.scalars(select(EmploymentTurn).where(
+        EmploymentTurn.conversation_id == item.id
+    ).order_by(EmploymentTurn.id.desc()).limit(1)).first()
+    existing = db.scalar(select(EmploymentTurn).where(
+        EmploymentTurn.conversation_id == item.id, EmploymentTurn.request_key == str(payload.request_key)
+    ))
+    if existing:
+        return turn_payload(existing)
+    if not check_rate_limit(f"employment-turn:{actor.user.id}", limit=12, window_seconds=60):
+        raise HTTPException(429, "发送消息过于频繁，请稍后再试")
+    if previous and turn_payload(previous)["status"] == "pending":
+        raise HTTPException(409, "上一条消息正在处理")
+    context = dict(previous.context) if previous else {}
+    for key in ("record_id", "compare_record_id", "position", "region"):
+        if key in payload.model_fields_set:
+            context[key] = getattr(payload, key)
+    if any(
+        value and not scope_records(db.query(AnalysisRecord), actor).filter(AnalysisRecord.id == value).first()
+        for value in (context.get("record_id"), context.get("compare_record_id"))
+    ):
+        raise HTTPException(404, "所选简历记录不存在")
+    skill = select_skill(active_skills(db, actor), payload.skill, payload.text, context, previous)
+    changed = db.execute(update(EmploymentConversation).where(
+        EmploymentConversation.id == item.id, EmploymentConversation.lock_version == item.lock_version
+    ).values(
+        lock_version=EmploymentConversation.lock_version + 1,
+        updated_at=utc_now(),
+        title=payload.text.splitlines()[0][:42] if previous is None else item.title,
+    )).rowcount
+    if not changed:
+        raise HTTPException(409, "会话刚刚更新，请重试")
+    if previous and previous.status == "pending":
+        db.execute(update(EmploymentTurn).where(
+            EmploymentTurn.id == previous.id, EmploymentTurn.status == "pending",
+            EmploymentTurn.updated_at < utc_now() - LEASE,
+        ).values(status="interrupted"))
+    turn = EmploymentTurn(conversation_id=item.id, request_key=str(payload.request_key),
+                          user_text=payload.text, context=context, skill_snapshot=skill)
+    db.add(turn)
+    db.commit()
+    tasks.add_task(run_turn, turn.id, turn.attempt)
+    return turn_payload(turn)
+
+
+@router.post("/conversations/{conversation_id}/turns/{turn_id}/retry", status_code=202)
+def retry_turn(
+    conversation_id: int, turn_id: int, tasks: BackgroundTasks,
+    actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db),
+):
+    item = find_conversation(db, actor, conversation_id)
+    row = db.scalars(select(EmploymentTurn).where(
+        EmploymentTurn.conversation_id == item.id
+    ).order_by(EmploymentTurn.id.desc()).limit(1)).first()
+    if not row or row.id != turn_id:
+        raise HTTPException(404, "只能重试最后一条消息")
+    if turn_payload(row)["status"] not in {"failed", "interrupted"}:
+        return turn_payload(row)
+    if not check_rate_limit(f"employment-turn:{actor.user.id}", limit=12, window_seconds=60):
+        raise HTTPException(429, "重试过于频繁，请稍后再试")
+    locked = db.execute(update(EmploymentConversation).where(
+        EmploymentConversation.id == item.id, EmploymentConversation.lock_version == item.lock_version
+    ).values(lock_version=EmploymentConversation.lock_version + 1, updated_at=utc_now())).rowcount
+    if not locked:
+        raise HTTPException(409, "会话刚刚更新，请重试")
+    changed = db.execute(update(EmploymentTurn).where(
+        EmploymentTurn.id == row.id, EmploymentTurn.attempt == row.attempt,
+        or_(EmploymentTurn.status.in_(["failed", "interrupted"]),
+            and_(EmploymentTurn.status == "pending", EmploymentTurn.updated_at < utc_now() - LEASE)),
+    ).values(attempt=EmploymentTurn.attempt + 1, status="pending", updated_at=utc_now())).rowcount
+    if not changed:
+        raise HTTPException(409, "消息刚刚更新，请重试")
+    db.commit()
+    tasks.add_task(run_turn, row.id, row.attempt)
+    return turn_payload(row)
+
+
+@router.get("/skills")
+def list_skills(actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    if actor.user.role != "admin":
+        return active_skills(db, actor)
+    rows = db.scalars(select(EmploymentSkill).where(EmploymentSkill.organization_id == actor.organization_id))
+    return [*BUILTIN_SKILLS, *({**row.definition, "version": row.version, "builtin": False} for row in rows)]
+
+
+@router.put("/skills")
+def save_skill(payload: SkillInput, actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    if actor.user.role != "admin":
+        raise HTTPException(403, "只有管理员可以配置技能")
+    if payload.slug in {skill["slug"] for skill in BUILTIN_SKILLS}:
+        raise HTTPException(409, "内置技能标识已使用")
+    item = db.scalar(select(EmploymentSkill).where(
+        EmploymentSkill.organization_id == actor.organization_id, EmploymentSkill.slug == payload.slug
+    ))
+    if item is None:
+        item = EmploymentSkill(organization_id=actor.organization_id, slug=payload.slug, definition=payload.model_dump())
+        db.add(item)
+    else:
+        if item.definition != payload.model_dump():
+            item.definition = payload.model_dump()
+            item.version += 1
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        raise HTTPException(409, "该技能刚刚创建，请刷新后编辑") from exc
+    return {**item.definition, "version": item.version, "builtin": False}
+
+
+@router.post("/skills/preview")
+def preview_skill(payload: SkillImport, actor: ActorContext = Depends(signed_in)):
+    if actor.user.role != "admin":
+        raise HTTPException(403, "只有管理员可以导入技能")
+    try:
+        if any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken, yaml.TagToken))
+               for token in yaml.scan(payload.definition)):
+            raise ValueError("请使用普通 YAML 字段")
+        definition = yaml.safe_load(payload.definition)
+        if not isinstance(definition, dict):
+            raise ValueError("请导入一个技能定义")
+        return SkillInput.model_validate(definition).model_dump()
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+        raise HTTPException(422, "技能定义无效，请核对字段、格式和工具名称") from exc

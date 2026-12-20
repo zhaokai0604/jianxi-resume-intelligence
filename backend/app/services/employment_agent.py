@@ -1,0 +1,446 @@
+"""Employment tools and orchestration. Resume data stays on the application server."""
+
+import json
+import logging
+import os
+import re
+from functools import partial
+from time import monotonic
+from urllib.parse import urlsplit
+
+import anyio
+import requests
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from sqlalchemy import select, update
+
+from app.core.database import SessionLocal
+from app.models.employment_agent import EmploymentConversation, EmploymentTurn
+from app.models.entities import AnalysisRecord, JobProfile, User
+from app.services.ai_http import get_ai_session
+from app.services.external_evidence import build_external_evidence
+from app.services.interview_engine import build_interview_prep
+from app.services.job_market import list_public_jobs
+from app.services.job_profile_presets import list_job_profile_presets
+from app.services.match_engine import match_job
+from app.services.platform_service import build_version_compare
+from app.services.runtime_config import get_ai_runtime_config
+from app.utils.json_tools import loads
+from app.utils.time import utc_now
+
+logger = logging.getLogger(__name__)
+TOOL_NAMES = {"search_jobs", "read_diagnosis", "compare_versions", "prepare_interview", "search_public_jobs"}
+BUILTIN_SKILLS = [
+    {"slug": "job-search", "name": "岗位查询", "description": "查询岗位要求和公开招聘来源",
+     "keywords": ["岗位", "招聘", "要求", "投", "适合"], "tools": ["search_jobs", "search_public_jobs"]},
+    {"slug": "resume-review", "name": "诊断与复评", "description": "根据简历证据给出建议并比对修订版",
+     "keywords": ["简历", "改", "补", "扣分", "复评", "对比", "实训", "实习"],
+     "tools": ["search_jobs", "search_public_jobs", "read_diagnosis", "compare_versions"]},
+    {"slug": "interview", "name": "面试训练", "description": "依据岗位生成面试练习题",
+     "keywords": ["面试", "出题", "面试题"], "tools": ["search_jobs", "search_public_jobs", "prepare_interview"]},
+]
+BUILTIN_SKILLS = [{**skill, "instructions": "", "version": 1, "builtin": True, "enabled": True} for skill in BUILTIN_SKILLS]
+
+
+def public_label(value, limit=60):
+    value = str(value or "").strip()
+    if not re.fullmatch(r"[\u3400-\u9fffa-zA-Z0-9＋+＆&. /-]{1," + str(limit) + "}", value):
+        return ""
+    if re.search(r"\d{5,}|姓名|电话|邮箱|简历如下", value):
+        return ""
+    return value
+
+
+def infer_position(text):
+    patterns = (
+        r"(?:想投|打算投|求职方向[是为]?|目标岗位[是为]?)[：: ]*([^，。！？?,!\n]{2,30})",
+        r"(?:查一下|查询|找一下|了解一下|应聘)[：: ]*([^，。！？?,!\n]{2,30})",
+        r"^([^，。！？?,!\n]{2,25}?)(?:这个岗位|岗位要求|招聘要求|需要什么|好找吗)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            value = re.split(r"的(?:招聘|岗位要求|面试)|这个岗位|有哪些|怎么样|可以吗|能吗|怎么|面试题|招聘|岗位要求", match[1])[0]
+            if value not in {"岗位", "合适岗位", "简历", "我的简历"}:
+                return public_label(value)
+    return ""
+
+
+def select_skill(skills, explicit, text, context, previous):
+    if explicit:
+        for skill in skills:
+            if skill["slug"] == explicit:
+                return skill
+        raise ValueError("技能已停用或不存在")
+    matches = [(sum(len(word) for word in skill["keywords"] if word in text), skill) for skill in skills]
+    hits, chosen = max(matches, key=lambda item: (item[0], not item[1]["builtin"]))
+    if hits:
+        return chosen
+    previous_slug = previous.skill_snapshot.get("slug") if previous else None
+    return next((skill for skill in skills if skill["slug"] == previous_slug),
+                BUILTIN_SKILLS[1] if context.get("record_id") else BUILTIN_SKILLS[0])
+
+
+def owned_record(db, user_id, org_id, record_id):
+    if not record_id:
+        return None
+    return db.scalar(select(AnalysisRecord).where(
+        AnalysisRecord.id == record_id, AnalysisRecord.user_id == user_id,
+        AnalysisRecord.organization_id == org_id, AnalysisRecord.status == "success",
+    ))
+
+
+def clean_url(value):
+    try:
+        parsed = urlsplit(value)
+        return value if parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username else ""
+    except ValueError:
+        return ""
+
+
+def search_web(position, region):
+    """Send only bounded public job labels to the configured search provider."""
+    if not position:
+        return {"status": "missing_position", "items": []}
+    key = os.getenv("EMPLOYMENT_BRAVE_SEARCH_KEY", "").strip()
+    if not key:
+        return search_with_qwen(position, region)
+    try:
+        response = requests.get(
+            "https://api.search.brave.com/res/v1/web/search",
+            headers={"X-Subscription-Token": key, "Accept": "application/json"},
+            params={"q": " ".join(filter(None, [position, region, "招聘 岗位职责 任职要求"])), "count": 5},
+            timeout=(5, 10),
+        )
+        response.raise_for_status()
+        rows = response.json().get("web", {}).get("results", [])
+    except (requests.RequestException, ValueError):
+        return {"status": "unavailable", "items": []}
+    items = [{"title": str(row.get("title", ""))[:150], "url": clean_url(row.get("url", "")),
+              "snippet": re.sub(r"<[^>]+>", "", str(row.get("description", "")))[:320],
+              "type": "公开搜索摘要", "checked_at": utc_now().date().isoformat()} for row in rows[:5]]
+    items = [item for item in items if item["url"] and item["title"]]
+    return {"status": "ok" if items else "empty", "items": items}
+
+
+def search_with_qwen(position, region):
+    config = get_ai_runtime_config()
+    if not config["api_key"] or config["provider"] != "openai_compatible":
+        return {"status": "unconfigured", "items": []}
+    if not re.fullmatch(
+        r"https://(?:dashscope\.aliyuncs\.com|[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com)/compatible-mode/v1/chat/completions",
+        config["api_url"],
+    ):
+        return {"status": "unconfigured", "items": []}
+    host = urlsplit(config["api_url"]).netloc
+    url = f"https://{host}/api/v1/services/aigc/text-generation/generation"
+    headers = {"Authorization": f"Bearer {config['api_key']}", "X-DashScope-SSE": "enable"}
+    payload = {
+        "model": config["model"],
+        "input": {"messages": [{"role": "user",
+                                "content": f"查询公开招聘或职业标准。岗位：{position}。地区：{region or '不限'}。"}]},
+        "parameters": {"result_format": "message", "incremental_output": True, "enable_search": True,
+                       "max_tokens": 240, "search_options": {"forced_search": True, "enable_source": True,
+                           "enable_citation": True, "prepend_search_result": True, "search_strategy": "turbo"}},
+    }
+    rows = []
+    started_at = monotonic()
+    try:
+        with get_ai_session().post(url, headers=headers, json=payload, stream=True, timeout=(5, 15)) as response:
+            response.raise_for_status()
+            for line in response.iter_lines():
+                if monotonic() - started_at > 28:
+                    break
+                if not line.startswith(b"data:"):
+                    continue
+                frame = json.loads(line[5:])
+                rows = (frame.get("output", {}).get("search_info") or {}).get("search_results") or []
+                if rows:
+                    break
+    except (requests.RequestException, ValueError, AttributeError, TypeError):
+        return {"status": "unavailable", "items": []}
+    items = []
+    for row in rows[:5]:
+        url = clean_url(row.get("url") or row.get("link") or "")
+        title = str(row.get("title") or "").strip()
+        if url and title and not any(item["url"] == url for item in items):
+            items.append({"title": title[:150], "url": url, "snippet": str(row.get("snippet") or "")[:320],
+                          "type": "公开搜索来源", "checked_at": utc_now().date().isoformat()})
+    return {"status": "ok" if items else "empty", "items": items}
+
+
+def make_mcp_server(user_id, org_id, context, allowed):
+    server = FastMCP("职途智诊")
+
+    @server.tool()
+    def search_jobs(position: str, region: str = "") -> dict:
+        """Read matching public job records, job presets, and the current account's job profiles."""
+        position = public_label(position)
+        region = public_label(region, 30)
+        if not position:
+            return {"items": [], "status": "missing_position"}
+        with SessionLocal() as db:
+            saved = db.scalars(select(JobProfile).where(
+                JobProfile.user_id == user_id, JobProfile.organization_id == org_id,
+                JobProfile.status != "archived", JobProfile.guest_session_id.is_(None),
+            )).all()
+            profiles = [{"target_position": row.target_position or row.name, "requirement_summary": row.requirement_summary}
+                        for row in saved]
+        items = []
+        needle = position.casefold().replace(" ", "")
+        for row, kind in (
+            *((row, "已核验招聘") for row in list_public_jobs()),
+            *((row, "我的岗位画像") for row in profiles),
+            *((row, "岗位画像预设") for row in list_job_profile_presets()),
+        ):
+            name = str(row.get("target_position") or row.get("name") or "")
+            location = str(row.get("city") or "")
+            normalized = name.casefold().replace(" ", "")
+            if not normalized or (needle not in normalized and normalized not in needle):
+                continue
+            if region and kind == "已核验招聘" and region not in location:
+                continue
+            items.append({
+                "title": name, "type": kind, "region": location,
+                "url": clean_url(row.get("source_url") or ""),
+                "requirements": row.get("must_skills") or row.get("requirement_summary") or row.get("description") or "",
+                "responsibilities": row.get("responsibilities") or [],
+            })
+        sufficient = any(item["requirements"] and (not region or item["region"]) for item in items)
+        return {"items": items[:5], "status": "ok" if sufficient else "insufficient"}
+
+    @server.tool()
+    async def search_public_jobs(position: str, region: str = "") -> dict:
+        """Find public recruiting information for a public job title and optional location."""
+        return await anyio.to_thread.run_sync(search_web, public_label(position), public_label(region, 30))
+
+    @server.tool()
+    def read_diagnosis() -> dict:
+        """Read the saved diagnostic evidence for the resume attached to this conversation."""
+        with SessionLocal() as db:
+            row = owned_record(db, user_id, org_id, context.get("record_id"))
+            if not row:
+                return {"status": "missing_record"}
+            sections = loads(row.sections_json, {})
+            match = loads(row.match_result_json, {})
+            result = {"status": "ok", "record_id": row.id, "score": row.total_score,
+                    "position": row.target_position, "diagnosis": loads(row.diagnosis_json, [])[:4],
+                    "suggestions": loads(row.suggestions_json, [])[:4],
+                    "missing_skills": (match.get("missing_keywords") or [])[:5],
+                    "external": build_external_evidence({"sections": sections, "parse_quality": sections.get("_parse_quality")})}
+            if context.get("jd"):
+                resume_sections = {key: value for key, value in sections.items()
+                                   if not key.startswith("_") and isinstance(value, list)}
+                resume_text = "\n".join(str(line) for value in resume_sections.values() for line in value)
+                jd_match = match_job(resume_text, [], context.get("position", ""), context["jd"], "manual",
+                                     sections=resume_sections)
+                result["jd_matched"] = jd_match.get("matched_keywords", [])[:6]
+                result["jd_missing"] = jd_match.get("missing_keywords", [])[:6]
+            return result
+
+    @server.tool()
+    def compare_versions() -> dict:
+        """Compare two accessible versions of the same resume for the same target job."""
+        with SessionLocal() as db:
+            a = owned_record(db, user_id, org_id, context.get("record_id"))
+            b = owned_record(db, user_id, org_id, context.get("compare_record_id"))
+            if not a or not b:
+                return {"status": "missing_versions"}
+            if (a.id == b.id or (a.root_record_id or a.id) != (b.root_record_id or b.id)
+                    or a.target_position != b.target_position or a.job_description != b.job_description
+                    or a.job_profile_id != b.job_profile_id or a.analysis_mode != b.analysis_mode):
+                return {"status": "different_basis"}
+            if a.version_no > b.version_no:
+                a, b = b, a
+            data = build_version_compare(a, b)
+            return {"status": "ok", "record_ids": [a.id, b.id], "a": a.total_score, "b": b.total_score,
+                    "dimensions": data.get("dimension_deltas", [])[:6]}
+
+    @server.tool()
+    def prepare_interview(position: str = "") -> dict:
+        """Generate practice questions with the existing interview engine."""
+        with SessionLocal() as db:
+            row = owned_record(db, user_id, org_id, context.get("record_id"))
+            sections = loads(row.sections_json, {}) if row else {}
+            match = loads(row.match_result_json, {}) if row else {}
+            diagnosis = loads(row.diagnosis_json, []) if row else []
+            result = build_interview_prep(sections, match, diagnosis, public_label(position), enable_ai=False)
+            questions = [question for group in result.get("categories", []) for question in group.get("questions", [])]
+            return {"status": "ok", "training": questions[:6]}
+
+    for tool in TOOL_NAMES - set(allowed):
+        server.remove_tool(tool)
+    return server
+
+
+async def gather_evidence(user_id, org_id, context, skill):
+    server = make_mcp_server(user_id, org_id, context, skill["tools"])
+    evidence = {}
+    async with create_connected_server_and_client_session(server) as client:
+        for tool in skill["tools"]:
+            if tool == "search_public_jobs" and evidence.get("search_jobs", {}).get("status") == "ok":
+                continue
+            if tool == "compare_versions" and not context.get("compare_record_id"):
+                continue
+            arguments = {}
+            if tool in {"search_jobs", "search_public_jobs", "prepare_interview"}:
+                arguments["position"] = context.get("position", "")
+            if tool in {"search_jobs", "search_public_jobs"}:
+                arguments["region"] = context.get("region", "")
+            result = await client.call_tool(tool, arguments)
+            if result.isError:
+                raise RuntimeError("就业 MCP 工具调用失败")
+            payload = result.structuredContent
+            if payload is None and len(result.content) == 1 and result.content[0].type == "text":
+                payload = json.loads(result.content[0].text)
+            if not isinstance(payload, dict):
+                raise RuntimeError("就业 MCP 工具返回格式无效")
+            evidence[tool] = payload
+    return evidence
+
+
+def local_answer(evidence, context, message):
+    position = context.get("position") or ""
+    parts = []
+    job = evidence.get("search_jobs", {})
+    web = evidence.get("search_public_jobs", {})
+    diagnosis = evidence.get("read_diagnosis", {})
+    compare = evidence.get("compare_versions", {})
+    if position:
+        parts.append(f"当前目标岗位为「{position}」。")
+    if job.get("items"):
+        parts.append("岗位库依据\n" + "\n".join(
+            f"• {row['title']}（{row['type']}）\n  " + (
+                "、".join(row["requirements"][:6]) if isinstance(row["requirements"], list) else row["requirements"]
+            ) for row in job["items"][:3]
+        ))
+    if web.get("items"):
+        parts.append("找到公开招聘线索，具体条件请以原页面为准。\n" + "\n".join(
+            f"• {row['title']}\n  {row['snippet']}" for row in web["items"][:3]
+        ))
+    elif web.get("status") in {"unconfigured", "unavailable", "empty"}:
+        parts.append("岗位库依据不足，本轮未能补到公开招聘资料。可以补充地区或贴出招聘要求，我会按你提供的内容继续。")
+    if diagnosis.get("status") == "ok":
+        parts.append(f"已读取你的简历诊断，原记录评分 {diagnosis['score']:.1f} 分。")
+        issues = [line for line in diagnosis["diagnosis"] if isinstance(line, str) and line]
+        if issues:
+            parts.append("原诊断重点\n" + "\n".join(f"• {line}" for line in issues[:3]))
+        tips = [line for line in diagnosis["suggestions"] if isinstance(line, str) and line]
+        if tips:
+            parts.append("可先修改\n" + "\n".join(f"• {line}" for line in tips[:3]))
+        if diagnosis.get("missing_skills"):
+            parts.append("待确认技能为 " + "、".join(diagnosis["missing_skills"]) + "。可补充实际项目里的操作和成果。")
+        parts.append("选一段最接近岗位的实习或实训，说明你用过什么工具、独立负责哪一步、留下什么记录。手头有真实统计时，可补任务量、覆盖范围或耗时。")
+    elif diagnosis.get("status") == "missing_record":
+        parts.append("请关联一份已分析的简历，我就能基于记录解释扣分、追问证据并给出修改建议。")
+    if compare.get("status") == "ok":
+        parts.append(f"两份历史记录的保存分数为 {compare['a']:.1f} 和 {compare['b']:.1f}。评分规则版本若有变化，应以同一规则复评后再比较。")
+    elif compare:
+        parts.append("请选同一份简历、同一岗位且分析条件一致的两个版本。")
+    questions = evidence.get("prepare_interview", {}).get("training", [])
+    if questions:
+        parts.append("面试练习\n" + "\n".join(
+            f"{number}. {question.get('question', '') if isinstance(question, dict) else question}"
+            for number, question in enumerate(questions, 1)
+        ))
+    if re.search(r"(?:招聘要求|JD|任职要求)[：:]", message, re.I):
+        parts.append("已收到你提供的招聘要求。")
+        if diagnosis.get("jd_matched"):
+            parts.append("按这份招聘要求已有关键词证据：" + "、".join(diagnosis["jd_matched"]) + "。")
+        if diagnosis.get("jd_missing"):
+            parts.append("还需核对：" + "、".join(diagnosis["jd_missing"]) + "。可结合你真实做过的项目补充证据。")
+    if not position:
+        parts.append("你想了解哪个岗位？例如「我想投设备维修」，也可以填写目标岗位和地区。")
+    return "\n\n".join(parts)
+
+
+def enhance_answer(evidence, skill, on_delta):
+    """Ask Qwen for coaching language using the existing fixed evidence vocabulary."""
+    config = get_ai_runtime_config()
+    if not config["api_key"] or config["provider"] != "openai_compatible":
+        return ""
+    data = evidence.get("read_diagnosis", {}).get("external", {})
+    safe_data = {"task": skill["slug"] if skill["builtin"] else "custom",
+                 "evidence": data, "role_evidence_found": bool(evidence.get("search_jobs", {}).get("items"))}
+    if not re.fullmatch(
+        r"https://(?:dashscope\.aliyuncs\.com|[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com)/compatible-mode/v1/chat/completions",
+        config["api_url"],
+    ):
+        return ""
+    answer = ""
+    started_at = latest_publish = monotonic()
+    try:
+        with get_ai_session().post(
+            config["api_url"], headers={"Authorization": f"Bearer {config['api_key']}"},
+            json={"model": config["model"], "max_tokens": 300, "stream": True,
+                     "messages": [
+                         {"role": "system", "content": "你是职业院校就业教练。根据结构化标志提出一条具体的证据追问或行动建议。不能编造经历、来源和分数。"},
+                         {"role": "user", "content": json.dumps(safe_data, ensure_ascii=False)},
+                     ]},
+            timeout=(5, 12), stream=True,
+        ) as response:
+            response.raise_for_status()
+            for line in response.iter_lines():
+                if monotonic() - started_at > 24 or len(answer) >= 600:
+                    break
+                if not line.startswith(b"data:"):
+                    continue
+                chunk = line[5:].strip()
+                if chunk == b"[DONE]":
+                    break
+                choices = json.loads(chunk).get("choices") or []
+                if choices:
+                    answer = (answer + str(choices[0].get("delta", {}).get("content") or ""))[:600]
+                if answer and monotonic() - latest_publish >= 0.65:
+                    on_delta(answer)
+                    latest_publish = monotonic()
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+        pass
+    return answer.strip()
+
+
+def persist_turn(turn_id, attempt, values):
+    with SessionLocal() as db:
+        db.execute(update(EmploymentTurn).where(
+            EmploymentTurn.id == turn_id, EmploymentTurn.attempt == attempt, EmploymentTurn.status == "pending",
+        ).values(updated_at=utc_now(), **values))
+        db.commit()
+
+
+async def run_turn(turn_id, attempt):
+    with SessionLocal() as db:
+        turn = db.get(EmploymentTurn, turn_id)
+        if not turn or turn.attempt != attempt or turn.status != "pending":
+            return
+        conversation = db.get(EmploymentConversation, turn.conversation_id)
+        user = db.get(User, conversation.user_id) if conversation else None
+        if not user or user.status != "active" or user.organization_id != conversation.organization_id:
+            return
+        user_id, org_id = user.id, conversation.organization_id
+        context, skill, message = dict(turn.context), turn.skill_snapshot, turn.user_text
+    context["position"] = infer_position(message) or public_label(context.get("position"))
+    context["region"] = public_label(context.get("region"), 30)
+    jd = re.search(r"(?:招聘要求|JD|任职要求)[：:]\s*(.{4,1600})", message, re.I | re.S)
+    if jd:
+        context["jd"] = jd[1]
+    try:
+        evidence = await gather_evidence(user_id, org_id, context, skill)
+        answer = local_answer(evidence, context, message)
+        visible_evidence = {tool: {key: value for key, value in result.items() if key != "external"}
+                            for tool, result in evidence.items()}
+        await anyio.to_thread.run_sync(persist_turn, turn_id, attempt,
+                                       {"answer": answer, "evidence": visible_evidence, "context": context})
+
+        def publish_delta(text):
+            persist_turn(turn_id, attempt, {"answer": answer + "\n\n下一步建议\n" + text})
+
+        extra = await anyio.to_thread.run_sync(partial(enhance_answer, evidence, skill, publish_delta))
+        if extra:
+            answer += "\n\n下一步建议\n" + extra
+        if skill.get("instructions"):
+            answer += "\n\n技能指导要点\n" + skill["instructions"]
+        values = {"answer": answer, "evidence": visible_evidence, "context": context, "status": "complete"}
+    except Exception:
+        logger.exception("就业会话工具调用失败，消息编号 %s", turn_id)
+        values = {"status": "failed"}
+    await anyio.to_thread.run_sync(persist_turn, turn_id, attempt, values)

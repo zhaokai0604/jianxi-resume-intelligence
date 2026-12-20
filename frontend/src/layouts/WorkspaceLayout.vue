@@ -30,7 +30,7 @@ const platform = usePlatform()
 const route = useRoute()
 const sidebarOpen = ref(false)
 
-const showTopbar = computed(() => route.name !== 'dashboard' && route.name !== 'login' && route.name !== 'register')
+const showTopbar = computed(() => !['employment', 'dashboard', 'login', 'register'].includes(route.name))
 const showHomeFooter = computed(() => route.name === 'dashboard')
 const showResumeDetailNav = computed(() => route.name === 'workspace-resume-detail')
 
@@ -73,9 +73,23 @@ watch(
 
         <div class="sidebar-scroll">
           <section class="sidebar-panel">
-            <span class="sidebar-label">工作区</span>
+            <span class="sidebar-label">求职工作台</span>
             <nav class="side-nav" aria-label="主导航">
-              <button :class="{ active: platform.activeTab === 'dashboard' }" @click="navigateTab('dashboard')">
+              <button :class="{ active: route.name === 'employment' }" @click="closeSidebar(); $router.push({ name: 'employment' })">
+                <Sparkles :size="17" />就业对话
+              </button>
+              <button :class="{ active: platform.activeTab === 'history' }" @click="navigateTab('history')">
+                <History :size="17" />简历空间
+              </button>
+              <button :class="{ active: platform.activeTab === 'jobs' }" @click="navigateTab('jobs')">
+                <BriefcaseBusiness :size="17" />岗位库
+              </button>
+            </nav>
+          </section>
+          <details class="sidebar-panel" :open="route.name !== 'employment'">
+            <summary class="sidebar-label">分析与报告</summary>
+            <nav class="side-nav" aria-label="分析与报告">
+              <button :class="{ active: route.name === 'dashboard' }" @click="navigateTab('dashboard')">
                 <BarChart3 :size="17" />工作台
               </button>
               <button :class="{ active: platform.activeTab === 'single' }" @click="navigateTab('single')">
@@ -86,12 +100,6 @@ watch(
               </button>
               <button :class="{ active: platform.activeTab === 'interview' }" @click="navigateTab('interview')">
                 <MessageCircle :size="17" />面试训练
-              </button>
-              <button :class="{ active: platform.activeTab === 'history' }" @click="navigateTab('history')">
-                <History :size="17" />简历空间
-              </button>
-              <button :class="{ active: platform.activeTab === 'jobs' }" @click="navigateTab('jobs')">
-                <BriefcaseBusiness :size="17" />岗位库
               </button>
               <button :class="{ active: platform.activeTab === 'tasks' }" @click="navigateTab('tasks')">
                 <ClipboardList :size="17" />任务中心
@@ -107,7 +115,7 @@ watch(
                 <FileText :size="17" />简历详情
               </button>
             </nav>
-          </section>
+          </details>
 
           <section v-if="platform.isTeacherOrAdmin" class="sidebar-panel">
             <span class="sidebar-label">指导端</span>

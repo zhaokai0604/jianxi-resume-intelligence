@@ -103,6 +103,25 @@ export async function fetchCurrentUser() {
   return request('/auth/me')
 }
 
+export const employmentApi = {
+  conversations: () => request('/employment/conversations'),
+  create: () => request('/employment/conversations', { method: 'POST' }),
+  detail: (id) => request(`/employment/conversations/${id}`),
+  send: (id, payload) => employmentJson(`/conversations/${id}/turns`, 'POST', payload),
+  retry: (id, turnId) => request(`/employment/conversations/${id}/turns/${turnId}/retry`, { method: 'POST' }),
+  skills: () => request('/employment/skills'),
+  saveSkill: (payload) => employmentJson('/skills', 'PUT', payload),
+  previewSkill: (definition) => employmentJson('/skills/preview', 'POST', { definition }),
+}
+
+function employmentJson(path, method, payload) {
+  return request(`/employment${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function fetchHealth() {
   return request('/health', { timeoutMs: 8000 })
 }
