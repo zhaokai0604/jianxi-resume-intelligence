@@ -15,11 +15,13 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy import select, update
 
 from app.core.database import SessionLocal
-from app.models.employment_agent import EmploymentConversation, EmploymentTurn
+from app.models.employment_agent import EmploymentConversation, EmploymentSkill, EmploymentTurn
 from app.models.entities import AnalysisRecord, JobProfile, User
 from app.services.ai_http import get_ai_session
 from app.services.employment_coaching import coaching_reply, update_coaching_facts
+from app.services.employment_documents import safe_text
 from app.services.employment_memory import memory_enabled, memory_proposal, recall_memory
+from app.services.employment_model import MODEL_SKILL, ModelUnavailable, run_model, tool_for_display, tool_for_model
 from app.services.employment_standards import review_resume
 from app.services.external_evidence import build_external_evidence
 from app.services.interview_engine import build_interview_prep
@@ -33,6 +35,7 @@ from app.utils.time import utc_now
 
 logger = logging.getLogger(__name__)
 TOOL_NAMES = {"search_jobs", "read_diagnosis", "compare_versions", "prepare_interview", "search_public_jobs"}
+TOOL_NAMES.update({"read_document", "search_public_web", "export_word", "get_resume_report"})
 BUILTIN_SKILLS = [
     {"slug": "job-search", "name": "岗位查询", "description": "查询岗位要求和公开招聘来源",
      "keywords": ["岗位", "招聘", "要求", "投", "适合"], "tools": ["search_jobs", "search_public_jobs"]},
@@ -41,6 +44,10 @@ BUILTIN_SKILLS = [
      "tools": ["search_jobs", "search_public_jobs", "read_diagnosis", "compare_versions"]},
     {"slug": "interview", "name": "面试训练", "description": "依据岗位生成面试练习题",
      "keywords": ["面试", "出题", "面试题"], "tools": ["search_jobs", "search_public_jobs", "prepare_interview"]},
+    {"slug": "document-work", "name": "文档处理", "description": "阅读公开或脱敏的文档，提取要点、比较或改写并导出 Word",
+     "keywords": [], "tools": ["read_document", "export_word"]},
+    {"slug": "public-research", "name": "公开资料检索", "description": "查找岗位、职业标准、招聘公告和其他公开资料并引用来源",
+     "keywords": [], "tools": ["search_jobs", "search_public_jobs", "search_public_web"]},
 ]
 BUILTIN_SKILLS = [{**skill, "instructions": "", "version": 2 if skill["slug"] == "resume-review" else 1,
                    "builtin": True, "enabled": True} for skill in BUILTIN_SKILLS]
@@ -157,7 +164,7 @@ def search_web(position, region):
     return {"status": "ok" if items else "empty", "items": items[:5]}
 
 
-def search_with_qwen(position, region):
+def search_with_qwen(position, region, *, general=False):
     config = get_ai_runtime_config()
     if not config["api_key"] or config["provider"] != "openai_compatible":
         return {"status": "unconfigured", "items": []}
@@ -169,10 +176,12 @@ def search_with_qwen(position, region):
     host = urlsplit(config["api_url"]).netloc
     url = f"https://{host}/api/v1/services/aigc/text-generation/generation"
     headers = {"Authorization": f"Bearer {config['api_key']}", "X-DashScope-SSE": "enable"}
+    query = f"查询以下主题的公开资料，优先政府或机构官网：{position}。" if general else (
+        f"查询公开招聘或职业标准。岗位：{position}。地区：{region or '不限'}。"
+    )
     payload = {
         "model": config["model"],
-        "input": {"messages": [{"role": "user",
-                                "content": f"查询公开招聘或职业标准。岗位：{position}。地区：{region or '不限'}。"}]},
+        "input": {"messages": [{"role": "user", "content": query}]},
         "parameters": {"result_format": "message", "incremental_output": True, "enable_search": True,
                        "max_tokens": 240, "search_options": {"forced_search": True, "enable_source": True,
                            "enable_citation": True, "prepend_search_result": True, "search_strategy": "turbo"}},
@@ -189,7 +198,8 @@ def search_with_qwen(position, region):
                     continue
                 frame = json.loads(line[5:])
                 rows = (frame.get("output", {}).get("search_info") or {}).get("search_results") or []
-                rows = [row for row in rows if useful_search_title(str(row.get("title") or ""), position)]
+                if not general:
+                    rows = [row for row in rows if useful_search_title(str(row.get("title") or ""), position)]
                 if rows:
                     break
     except (requests.RequestException, ValueError, AttributeError, TypeError):
@@ -204,7 +214,7 @@ def search_with_qwen(position, region):
     return {"status": "ok" if items else "empty", "items": items[:5]}
 
 
-def make_mcp_server(user_id, org_id, context, allowed):
+def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=()):
     server = FastMCP("职途智诊")
 
     @server.tool()
@@ -250,8 +260,8 @@ def make_mcp_server(user_id, org_id, context, allowed):
         return await anyio.to_thread.run_sync(search_web, public_label(position), public_label(region, 30))
 
     @server.tool()
-    def read_diagnosis() -> dict:
-        """Read the saved diagnostic evidence for the resume attached to this conversation."""
+    def read_diagnosis(position: str = "", requirements: str = "") -> dict:
+        """读取当前会话中已关联的简历诊断。独立于普通文档附件；传入目标岗位和从招聘资料提取的要求可逐项对照。"""
         with SessionLocal() as db:
             row = owned_record(db, user_id, org_id, context.get("record_id"))
             if not row:
@@ -293,6 +303,17 @@ def make_mcp_server(user_id, org_id, context, allowed):
                                      sections=resume_sections)
                 result["jd_matched"] = jd_match.get("matched_keywords", [])[:6]
                 result["jd_missing"] = jd_match.get("missing_keywords", [])[:6]
+            if evidence is not None:
+                inputs = result["review_inputs"]
+                target = public_label(position) or context.get("position") or row.target_position or ""
+                requirements = safe_text(requirements[:1600]).strip()
+                result["role_review"] = review_resume(
+                    target, inputs["sections"],
+                    jd=requirements or (inputs["jd"] if target == row.target_position else ""),
+                    jobs=(evidence.get("search_jobs") or {}).get("items", ()),
+                    web=(evidence.get("search_public_jobs") or {}).get("items", ()),
+                    jd_source=None if requirements else inputs.get("source"),
+                )
             return result
 
     @server.tool()
@@ -318,15 +339,61 @@ def make_mcp_server(user_id, org_id, context, allowed):
         """Generate practice questions with the existing interview engine."""
         with SessionLocal() as db:
             row = owned_record(db, user_id, org_id, context.get("record_id"))
-            sections = loads(row.sections_json, {}) if row else {}
-            match = loads(row.match_result_json, {}) if row else {}
-            diagnosis = loads(row.diagnosis_json, []) if row else []
+            sections = loads(row.sections_json, {}) if row and evidence is None else {}
+            match = loads(row.match_result_json, {}) if row and evidence is None else {}
+            diagnosis = loads(row.diagnosis_json, []) if row and evidence is None else []
             result = build_interview_prep(sections, match, diagnosis, public_label(position), enable_ai=False)
             questions = [question for group in result.get("categories", []) for question in group.get("questions", [])]
             return {"status": "ok", "training": questions[:6]}
 
+    @server.tool()
+    def read_document() -> dict:
+        """阅读会话中的普通附件，例如招聘公告、岗位说明或学习资料。它和会话关联的简历是两个独立对象。"""
+        document = context.get("document")
+        return {"status": "ok", **document} if document else {"status": "missing_document"}
+
+    @server.tool()
+    async def search_public_web(topic: str) -> dict:
+        """Search public sources using a short public topic, never personal data or private excerpts."""
+        topic = public_label(re.sub(r"[，、：:；;？?（）()《》「」“”\"|]", " ", topic), 80) if safe_text(topic) == topic else ""
+        if not topic:
+            return {"status": "invalid_public_topic", "items": []}
+        return await anyio.to_thread.run_sync(partial(search_with_qwen, topic, "", general=True))
+
+    @server.tool()
+    def get_resume_report() -> dict:
+        """Prepare access to the existing downloadable Word diagnosis report for the attached resume."""
+        with SessionLocal() as db:
+            row = owned_record(db, user_id, org_id, context.get("record_id"))
+            return {"status": "ok", "record_id": row.id} if row else {"status": "missing_record"}
+
+    @server.tool()
+    def export_word(title: str, body: str) -> dict:
+        """Create a downloadable Word attachment with complete text. Use Markdown headings and simple bullets."""
+        title = safe_text(title).strip()[:80]
+        body = safe_text(body).strip()[:10000]
+        if not title or not body:
+            return {"status": "missing_content", "title": title}
+        sources = {}
+        for key in ("search_jobs", "search_public_jobs", "search_public_web"):
+            for item in ((evidence or {}).get(key) or {}).get("items", []):
+                if item.get("url"):
+                    sources[item["url"]] = {"title": item["title"], "url": item["url"]}
+        return {"status": "ok", "title": title, "body": body, "sources": list(sources.values())}
+
+    @server.tool()
+    def use_skill(slug: str) -> dict:
+        """Read the selected enabled skill's instructions and see its suggested MCP tools."""
+        skill = next((item for item in skills if item["slug"] == slug), None)
+        if not skill:
+            return {"status": "unknown_skill"}
+        return {"status": "ok", "name": skill["name"], "slug": skill["slug"],
+                "instructions": safe_text(skill["instructions"] or skill["description"]), "tools": skill["tools"]}
+
     for tool in TOOL_NAMES - set(allowed):
         server.remove_tool(tool)
+    if evidence is None:
+        server.remove_tool("use_skill")
     return server
 
 
@@ -506,7 +573,8 @@ def finish_reassessment(turn_id, attempt, context, user_id, org_id):
         answer += f"\n\n下降最多的是{strongest_drop['name']}，对总分影响 {strongest_drop['contribution']:.2f} 分。"
     persist_turn(turn_id, attempt, {
         "status": "complete", "answer": answer, "evidence": {"reassessment": report},
-        "context": {"record_id": report["after_id"], "compare_record_id": report["before_id"], "position": report["position"]},
+        "context": {**{key: context[key] for key in ("document",) if key in context},
+                    "record_id": report["after_id"], "compare_record_id": report["before_id"], "position": report["position"]},
     })
 
 
@@ -526,6 +594,20 @@ async def run_turn(turn_id, attempt):
         proposal = None if skill["slug"] == "reassessment" else memory_proposal(message)
         enabled = memory_enabled(db, user_id, org_id) if proposal is not None else None
         memories = recall_memory(db, user_id, org_id) if proposal is None and skill["slug"] != "reassessment" else {}
+        if skill["slug"] == MODEL_SKILL["slug"]:
+            earlier = db.scalars(select(EmploymentTurn).where(
+                EmploymentTurn.conversation_id == conversation.id, EmploymentTurn.id < turn.id,
+                EmploymentTurn.status == "complete", EmploymentTurn.skill_snapshot["slug"].as_string() == MODEL_SKILL["slug"],
+            ).order_by(EmploymentTurn.id.desc()).limit(6)).all()
+            history = [{"role": role, "content": safe_text(value)[:2500]} for old in reversed(earlier)
+                       for role, value in (("user", old.user_text), ("assistant", old.answer)) if value]
+            prior = next((old.evidence["read_diagnosis"] for old in earlier
+                          if old.context.get("record_id") == context.get("record_id")
+                          and (old.evidence.get("read_diagnosis") or {}).get("status") == "ok"), None)
+            prior_review = tool_for_model("read_diagnosis", prior) if prior else None
+            custom = db.scalars(select(EmploymentSkill).where(EmploymentSkill.organization_id == org_id)
+                                .order_by(EmploymentSkill.id).limit(100)).all()
+            skills = [*BUILTIN_SKILLS, *(item.definition for item in custom if item.definition.get("enabled"))]
     if skill["slug"] == "reassessment":
         await anyio.to_thread.run_sync(finish_reassessment, turn_id, attempt, context, user_id, org_id)
         return
@@ -538,6 +620,34 @@ async def run_turn(turn_id, attempt):
         )
         persist_turn(turn_id, attempt, {"answer": answer, "status": "complete",
                                       "evidence": proposal_evidence if proposal and enabled else {}})
+        return
+    if skill["slug"] == MODEL_SKILL["slug"]:
+        evidence = {}
+
+        def visible():
+            return {key: tool_for_display(key, value) for key, value in evidence.items()}
+
+        async def progress(name):
+            if not await anyio.to_thread.run_sync(persist_turn, turn_id, attempt, {"evidence": visible()}):
+                raise InterruptedError
+
+        effective = dict(context)
+        for kind in ("position", "region"):
+            if not effective.get(kind) and kind in memories:
+                effective[kind] = memories[kind]["content"]
+        server = make_mcp_server(user_id, org_id, effective, TOOL_NAMES, evidence=evidence, skills=skills)
+        try:
+            answer = await run_model(server, history, message, effective, skills, evidence, progress, prior_review)
+            values = {"answer": answer, "status": "complete", "evidence": {**visible(),
+                      **({"export_word": evidence["export_word"]} if "export_word" in evidence else {})}}
+        except InterruptedError:
+            return
+        except ModelUnavailable as exc:
+            values = {"answer": str(exc), "status": "failed", "evidence": visible()}
+        except Exception:
+            logger.exception("就业模型工具调用失败，消息编号 %s", turn_id)
+            values = {"answer": "本轮工具执行失败，请重试。", "status": "failed", "evidence": visible()}
+        await anyio.to_thread.run_sync(persist_turn, turn_id, attempt, values)
         return
     original_position = public_label(context.get("position"))
     context["position"] = infer_position(message) or original_position

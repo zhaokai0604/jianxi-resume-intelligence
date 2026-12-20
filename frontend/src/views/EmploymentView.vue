@@ -6,7 +6,7 @@ import {
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { analyzeResume, employmentApi, fetchHistory, fetchHistoryStatus } from '../api/client'
+import { analyzeResume, employmentApi, fetchHistory, fetchHistoryStatus, rewriteReportUrl } from '../api/client'
 import brandLogo from '../assets/jianxi-logo.png'
 import beianBadge from '../assets/beian-badge.png'
 import ReassessmentCard from '../components/ReassessmentCard.vue'
@@ -20,6 +20,8 @@ const route = useRoute()
 const conversations = ref([])
 const current = ref(null)
 const draft = ref('')
+const documentFile = ref(null)
+const documentConfirmed = ref(false)
 const position = ref('')
 const region = ref('')
 const recordId = ref(null)
@@ -68,7 +70,12 @@ const toolLabels = {
   read_diagnosis: '读取简历诊断',
   compare_versions: '比较简历版本',
   prepare_interview: '生成面试题',
+  read_document: '阅读文档',
+  search_public_web: '检索公开资料',
+  export_word: '整理 Word',
+  get_resume_report: '获取原诊断报告',
 }
+const evidenceLabels = { ...toolLabels, use_skill: '载入技能' }
 const starters = [
   { icon: BriefcaseBusiness, label: '了解岗位', detail: '查任职要求和公开来源', prompt: '我想投设备维修，应该准备什么？' },
   { icon: FileText, label: '诊断简历', detail: '定位经历缺口，给出改写建议', prompt: '根据我的简历找出最该补充的经历。', needsResume: true },
@@ -344,7 +351,8 @@ let attemptPayload
 let attemptConversation
 async function send() {
   const text = draft.value.trim()
-  if (!text || busy.value || uploadBusy.value || threadLoading.value || threadLoadError.value || latest.value?.status === 'pending') return
+  if (!text || (documentFile.value && !documentConfirmed.value) || busy.value || uploadBusy.value ||
+      threadLoading.value || threadLoadError.value || latest.value?.status === 'pending') return
   busy.value = true
   notice.value = ''
   const context = {
@@ -352,6 +360,7 @@ async function send() {
     compare_record_id: compareId.value, skill: selectedSkill.value || null,
   }
   try {
+    if (documentFile.value) context.attachment = await employmentApi.document(documentFile.value)
     const id = Number(route.params.conversationId) || await createConversation()
     const generation = requestGeneration
     if (attemptConversation !== id || JSON.stringify(attemptPayload?.context) !== JSON.stringify(context)) {
@@ -363,12 +372,26 @@ async function send() {
     attemptPayload = null
     if (generation !== requestGeneration) return
     draft.value = ''
+    documentFile.value = null
+    documentConfirmed.value = false
     await Promise.all([refreshThread(id, generation), refreshSidebar()])
   } catch (error) {
     showError(error)
   } finally {
     busy.value = false
   }
+}
+
+function chooseDocument(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file) return
+  if (file.size > 3 * 1024 * 1024) {
+    showError(new Error('文档须在 3 MB 以内。'))
+    return
+  }
+  documentFile.value = file
+  documentConfirmed.value = false
 }
 
 async function retry(turnId) {
@@ -476,12 +499,17 @@ async function saveSkill() {
 }
 
 function sources(turn) {
-  return [...(turn.evidence?.search_jobs?.items || []), ...(turn.evidence?.search_public_jobs?.items || [])]
-    .filter((item) => item.url)
+  const items = [...(turn.evidence?.search_jobs?.items || []), ...(turn.evidence?.search_public_jobs?.items || []),
+    ...(turn.evidence?.search_public_web?.items || [])].filter((item) => item.url)
+  return [...new Map(items.map((item) => [item.url, item])).values()]
 }
 
 watch([accountId, () => route.params.conversationId], () => {
-  if (!busy.value) draft.value = ''
+  if (!busy.value) {
+    draft.value = ''
+    documentFile.value = null
+    documentConfirmed.value = false
+  }
   closeHistory()
   showContext.value = false
   notice.value = ''
@@ -721,8 +749,6 @@ onBeforeUnmount(() => {
           <label>技能标识<input v-model.trim="skillForm.slug" required placeholder="internship-evidence" /></label>
           <label>技能名称<input v-model.trim="skillForm.name" required maxlength="50" /></label>
           <label>适用场景<input v-model.trim="skillForm.description" required maxlength="180" /></label>
-          <label>自动触发词<input :value="skillForm.keywords.join('，')" placeholder="以逗号分隔"
-            @change="skillForm.keywords = $event.target.value.split(/[,，]/).map((word) => word.trim()).filter(Boolean)" /></label>
           <label class="full-field">指导步骤<textarea v-model.trim="skillForm.instructions" maxlength="1000" rows="3" /></label>
           <fieldset class="full-field"><legend>MCP 工具</legend>
             <label v-for="(label, key) in toolLabels" :key="key"><input v-model="skillForm.tools" type="checkbox" :value="key" />{{ label }}</label>
@@ -730,8 +756,9 @@ onBeforeUnmount(() => {
           <label class="inline-field"><input v-model="skillForm.enabled" type="checkbox" />启用</label>
           <button class="employment-button" type="submit" :disabled="!skillForm.tools.length">保存技能</button>
         </form>
-        <details class="skill-import"><summary>导入 YAML 或 JSON</summary>
-          <textarea v-model.trim="importText" rows="5" maxlength="6000" aria-label="技能定义"
+        <details class="skill-import"><summary>导入 YAML、JSON 或 SKILL.md</summary>
+          <p>导入后核对指导内容和 MCP 工具，再启用技能。</p>
+          <textarea v-model.trim="importText" rows="5" maxlength="12000" aria-label="技能定义"
             placeholder="slug: internship-evidence&#10;name: 实训证据追问&#10;description: 帮学生梳理实训证据&#10;tools: [read_diagnosis]" />
           <button class="employment-button" type="button" :disabled="!importText" @click="importSkill">校验并填入表单</button>
         </details>
@@ -787,6 +814,7 @@ onBeforeUnmount(() => {
               </details>
               <p v-if="turn.status === 'pending'" role="status">{{
                 turn.skill.slug === 'reassessment' ? '正在按原岗位重新比较两个版本…' :
+                  turn.skill.slug === 'employment-agent' ? '千问正在处理，可展开查看已执行的工具。' :
                   turn.answer ? '正在补充指导建议…' : '正在调用就业工具…'
               }}</p>
               <template v-else-if="turn.status !== 'complete'">
@@ -795,10 +823,16 @@ onBeforeUnmount(() => {
               </template>
               <ReassessmentCard v-if="turn.reassessment" :result="turn.reassessment" />
               <RoleEvidenceCard v-if="turn.evidence?.read_diagnosis?.role_review" :review="turn.evidence.read_diagnosis.role_review" />
+              <div v-if="turn.status === 'complete'" class="employment-actions">
+                <a v-if="turn.evidence?.export_word?.status === 'ok'" class="employment-button"
+                  :href="employmentApi.wordUrl(current.id, turn.id)"><FileText :size="16" />下载 Word</a>
+                <a v-if="turn.evidence?.get_resume_report?.record_id" class="employment-button"
+                  :href="rewriteReportUrl(turn.evidence.get_resume_report.record_id)"><FileText :size="16" />下载简历诊断报告</a>
+              </div>
               <details v-if="sources(turn).length || Object.keys(turn.evidence || {}).length">
                 <summary>查看调用依据</summary>
                 <ul>
-                  <li v-for="tool in Object.keys(turn.evidence || {})" :key="tool">{{ toolLabels[tool] }}</li>
+                  <li v-for="(result, tool) in turn.evidence" :key="tool">{{ evidenceLabels[tool] }}{{ result.name ? ' · ' + result.name : '' }}</li>
                   <li v-for="source in sources(turn)" :key="source.url">
                     <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a> · {{ source.type }}
                   </li>
@@ -829,6 +863,10 @@ onBeforeUnmount(() => {
               <Paperclip :size="16" />{{ uploadBusy ? '分析中…' : '上传简历' }}
               <input type="file" aria-label="上传简历" accept=".docx,.pdf" :disabled="uploadBusy" @change="upload" />
             </label>
+            <label class="employment-button upload-button">
+              <FileText :size="16" />附加文档
+              <input type="file" aria-label="附加文档" accept=".docx,.pdf,.txt,.md" :disabled="busy" @change="chooseDocument" />
+            </label>
             <button v-if="recordId" type="button" class="employment-button context-button"
               :disabled="busy || uploadBusy || threadLoading || latest?.status === 'pending'"
               @click="openReassessment">上传新版复评</button>
@@ -840,8 +878,14 @@ onBeforeUnmount(() => {
             <button type="button" class="employment-button context-button" :aria-expanded="showContext"
               @click="showContext = !showContext">{{ recordId ? '已关联简历' : '岗位与简历' }}</button>
             <button class="employment-primary send-button" type="submit" title="发送（Ctrl / ⌘ + Enter）"
-              :disabled="!draft.trim() || busy || uploadBusy || threadLoading || latest?.status === 'pending'"><ArrowUp :size="18" />发送</button>
+              :disabled="!draft.trim() || (documentFile && !documentConfirmed) || busy || uploadBusy || threadLoading || latest?.status === 'pending'"><ArrowUp :size="18" />发送</button>
           </div>
+          <div v-if="documentFile" class="document-consent">
+            <span>{{ documentFile.name }}</span>
+            <label><input v-model="documentConfirmed" type="checkbox" />确认文档已公开或脱敏，同意将提取文本交给千问处理</label>
+            <button type="button" class="employment-button" @click="documentFile = null; documentConfirmed = false">移除附件</button>
+          </div>
+          <small v-if="!documentFile && latest?.context?.document_name" class="document-context">本对话文档 · {{ latest.context.document_name }}</small>
           <div v-if="activeResume || position" class="composer-context" aria-label="当前对话依据">
             <span v-if="activeResume" :title="activeResume.filename"><FileText :size="13" />{{ activeResume.filename }}</span>
             <span v-if="position"><BriefcaseBusiness :size="13" />{{ position }}</span>
@@ -989,6 +1033,10 @@ onBeforeUnmount(() => {
 .upload-button:focus-within { outline: 2px solid var(--accent); }
 .is-loading, button:disabled { opacity: .55; cursor: not-allowed; }
 .composer-context { display: flex; flex-wrap: wrap; gap: 5px 8px; padding-top: 6px; }
+.document-consent { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 8px; background: #f3f7fc; border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.document-consent label { display: inline-flex; align-items: center; gap: 6px; }
+.document-consent input { width: auto; margin: 0; }
+.document-context { color: var(--muted); overflow-wrap: anywhere; }
 .composer-context span { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; overflow-wrap: anywhere; background: #f0f5fb; border-radius: 5px; padding: 2px 6px; color: #405879; font-size: 12px; }
 .employment-footer { display: flex; justify-content: center; flex-wrap: wrap; gap: 3px 11px; padding: 4px 7px 7px; font-size: 10px; color: #5b6d81; }
 .employment-footer a { color: inherit; }

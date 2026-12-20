@@ -9,6 +9,7 @@ from app.core.database import SessionLocal
 from app.models.employment_agent import EmploymentTurn
 from app.models.entities import AnalysisRecord, User
 from app.services import employment_agent
+from app.services import employment_model
 from app.services.employment_coaching import update_coaching_facts
 from app.services.employment_memory import memory_proposal
 from app.services.employment_standards import review_resume
@@ -19,6 +20,66 @@ from app.utils.time import utc_now
 def login(client, username="sysadmin", password="Password1"):
     response = client.post("/api/auth/login", json={"username": username, "password": password})
     assert response.status_code == 200
+
+
+def test_model_selects_tools_for_document_and_remembers_turn(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+    with SessionLocal() as db:
+        user = db.query(User).filter(User.username == "sysadmin").one()
+        record = AnalysisRecord(user_id=user.id, organization_id=user.organization_id, original_filename="脱敏简历.docx",
+                                target_position="软件测试", total_score=86,
+                                sections_json=dumps({"projects": ["在门店商城实训中记录3个缺陷，完成回归复测。"]}))
+        db.add(record)
+        db.commit()
+        record_id = record.id
+    monkeypatch.setattr(employment_agent, "search_web", lambda *_: {
+        "status": "ok", "items": [{"title": "测试岗位公开说明", "url": "https://example.org/position", "snippet": "执行功能测试"}],
+    })
+    requested_tools = iter([
+        ("read_document", {}),
+        ("search_public_jobs", {"position": "软件测试"}),
+        ("read_diagnosis", {"position": "软件测试", "requirements": "执行功能测试、记录缺陷"}),
+        ("export_word", {"title": "岗位对照", "body": "## 下一步\n- 补充实际覆盖的模块"}),
+        None,
+    ])
+    transcripts = []
+
+    def completion(config, messages, tools):
+        transcripts.append(list(messages))
+        assert any(tool["function"]["name"] == "read_document" for tool in tools)
+        call = next(requested_tools)
+        if call is None:
+            return {"content": "已完成岗位对照，请补充本人负责的模块。"}
+        name, args = call
+        return {"tool_calls": [{"id": name, "type": "function", "function": {"name": name, "arguments": dumps(args)}}]}
+
+    monkeypatch.setattr(employment_model, "model_completion", completion)
+    path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
+    request = {"request_key": str(uuid4()), "text": "阅读文档、联网找岗位并导出 Word。", "record_id": record_id,
+               "attachment": {"filename": "岗位.txt", "confirmed_public_or_deidentified": True,
+                              "content_base64": base64.b64encode("执行测试\n邮件：sample@example.org".encode()).decode()}}
+    assert client.post(f"{path}/turns", json=request).status_code == 202
+    first = client.get(path).json()["turns"][0]
+    assert first["status"] == "complete", first
+    assert first["skill"]["slug"] == "employment-agent"
+    assert first["evidence"]["read_diagnosis"]["score"] == 86
+    assert "text" not in first["evidence"]["read_document"] and "document" not in first["context"]
+    all_inputs = dumps(transcripts)
+    assert "在门店商城实训中记录3个缺陷" not in all_inputs and "sample@example.org" not in all_inputs
+    word_path = f"{path}/turns/{first['id']}/word"
+    doc = Document(BytesIO(client.get(word_path).content))
+    assert any("补充实际覆盖的模块" in paragraph.text for paragraph in doc.paragraphs)
+    assert any("https://example.org/position" in paragraph.text for paragraph in doc.paragraphs)
+    assert client.post(f"{path}/turns", json={"request_key": str(uuid4()), "text": "刚才那段怎么展开？"}).status_code == 202
+    assert client.get(path).json()["turns"][-1]["status"] == "complete"
+    assert any(message["role"] == "assistant" and "补充实际覆盖的模块" in message["content"] for message in transcripts[-1])
+    client.post("/api/auth/logout")
+    assert client.get(word_path).status_code == 401
 
 
 def test_conversation_persistence_mcp_and_account_boundary(client, monkeypatch):

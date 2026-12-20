@@ -114,6 +114,10 @@ export const employmentApi = {
   memorySetting: (enabled) => employmentJson('/memories/settings', 'PUT', { enabled }),
   deleteMemory: (id) => request(`/employment/memories${id ? '/' + id : ''}`, { method: 'DELETE' }),
   send: (id, payload) => employmentJson(`/conversations/${id}/turns`, 'POST', payload),
+  document: async (file) => ({
+    filename: file.name, content_base64: await fileToBase64(file), confirmed_public_or_deidentified: true,
+  }),
+  wordUrl: (id, turnId) => `${API_BASE}/employment/conversations/${id}/turns/${turnId}/word`,
   reassess: async (id, file, baseRecordId, requestKey) => employmentJson(`/conversations/${id}/reassessments`, 'POST', {
     request_key: requestKey, filename: file.name, base_record_id: baseRecordId, content_base64: await fileToBase64(file),
   }),

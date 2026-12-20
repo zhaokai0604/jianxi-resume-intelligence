@@ -1,11 +1,14 @@
 import base64
 import binascii
+import re
 from datetime import timedelta
 from typing import Literal
+from urllib.parse import quote
 from uuid import UUID
 
 import yaml
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -23,15 +26,24 @@ from app.models.employment_agent import (
 )
 from app.models.entities import AnalysisRecord
 from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, select_skill
+from app.services.employment_documents import read_attachment, render_word
 from app.services.employment_memory import memory_enabled, memory_payload, memory_scope, validate_memory
+from app.services.employment_model import MODEL_SKILL, model_agent_enabled
 from app.services.platform_service import create_single_analysis_job
 from app.services.rate_limit import check_rate_limit
+from app.services.report import export_stem
 from app.services.resume_reassessment import original_basis
 from app.services.storage import remove_path, save_upload_bytes, validate_upload
 from app.utils.time import utc_now
 
 router = APIRouter(prefix="/employment")
 LEASE = timedelta(minutes=3)
+
+
+class TurnAttachment(BaseModel):
+    filename: str = Field(min_length=1, max_length=180)
+    content_base64: str = Field(min_length=1, max_length=4 * 1024 * 1024)
+    confirmed_public_or_deidentified: Literal[True]
 
 
 class TurnInput(BaseModel):
@@ -44,6 +56,7 @@ class TurnInput(BaseModel):
     position: str | None = Field(default=None, max_length=60)
     region: str | None = Field(default=None, max_length=30)
     skill: str | None = Field(default=None, max_length=64)
+    attachment: TurnAttachment | None = None
 
 
 class SkillInput(BaseModel):
@@ -73,7 +86,7 @@ class SkillInput(BaseModel):
 
 
 class SkillImport(BaseModel):
-    definition: str = Field(min_length=1, max_length=6000)
+    definition: str = Field(min_length=1, max_length=12000)
 
 
 class ConversationTitle(BaseModel):
@@ -129,11 +142,18 @@ def turn_payload(row, now=None):
     status = row.status
     if status == "pending" and row.updated_at < (now or utc_now()) - LEASE:
         status = "interrupted"
+    context = {key: value for key, value in row.context.items() if key not in {"document", "preferred_skill"}}
+    document = row.context.get("document")
+    if document:
+        context["document_name"] = document["filename"]
+    evidence = {key: value for key, value in row.evidence.items() if not key.startswith("memory_") and key != "reassessment"}
+    if word := evidence.get("export_word"):
+        evidence["export_word"] = {key: value for key, value in word.items() if key != "body"}
     return {
         "id": row.id, "request_key": row.request_key, "text": row.user_text,
-        "answer": row.answer, "status": status, "context": row.context,
+        "answer": row.answer, "status": status, "context": context,
         "skill": {key: row.skill_snapshot.get(key) for key in ("slug", "name", "version")},
-        "evidence": {key: value for key, value in row.evidence.items() if not key.startswith("memory_") and key != "reassessment"},
+        "evidence": evidence,
         "reassessment": row.evidence.get("reassessment"),
         "memory_proposal": row.evidence.get("memory_proposal"),
         "memory_proposals": row.evidence.get("memory_proposals", []),
@@ -165,6 +185,19 @@ def read_conversation(conversation_id: int, actor: ActorContext = Depends(signed
         EmploymentTurn.conversation_id == item.id
     ).order_by(EmploymentTurn.id.desc()).limit(100)).all()
     return {"id": item.id, "title": item.title, "turns": [turn_payload(row) for row in reversed(rows)]}
+
+
+@router.get("/conversations/{conversation_id}/turns/{turn_id}/word")
+def download_word(conversation_id: int, turn_id: int, actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    item = find_conversation(db, actor, conversation_id)
+    row = db.get(EmploymentTurn, turn_id)
+    word = row.evidence.get("export_word") if row and row.conversation_id == item.id and row.status == "complete" else None
+    if not word or word.get("status") != "ok" or not word.get("body"):
+        raise HTTPException(404, "未找到此 Word 附件")
+    filename = quote(export_stem(word["title"], "就业指导") + ".docx")
+    return Response(render_word(word["title"], word["body"], word.get("sources") or []),
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}", "Cache-Control": "private, no-store"})
 
 
 @router.patch("/conversations/{conversation_id}")
@@ -271,7 +304,7 @@ def delete_memory(memory_id: int | None = None, actor: ActorContext = Depends(si
 
 @router.post("/conversations/{conversation_id}/turns", status_code=202)
 def create_turn(
-    conversation_id: int, payload: TurnInput, tasks: BackgroundTasks,
+    conversation_id: int, payload: TurnInput, tasks: BackgroundTasks, request: Request,
     actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db),
 ):
     item = find_conversation(db, actor, conversation_id)
@@ -301,7 +334,22 @@ def create_turn(
         for value in (context.get("record_id"), context.get("compare_record_id"))
     ):
         raise HTTPException(404, "所选简历记录不存在")
-    skill = select_skill(active_skills(db, actor), payload.skill, payload.text, context, previous)
+    skills = active_skills(db, actor)
+    if model_agent_enabled():
+        if payload.skill and not any(payload.skill == item["slug"] for item in skills):
+            raise HTTPException(422, "技能已停用或不存在")
+        if payload.attachment:
+            enforce_upload_rate_limit(request, actor)
+            try:
+                context["document"] = read_attachment(payload.attachment.filename, payload.attachment.content_base64)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        context["preferred_skill"] = payload.skill
+        skill = MODEL_SKILL
+    else:
+        if payload.attachment:
+            raise HTTPException(503, "文档会话需要启用千问 Agent")
+        skill = select_skill(skills, payload.skill, payload.text, context, previous)
     changed = db.execute(update(EmploymentConversation).where(
         EmploymentConversation.id == item.id, EmploymentConversation.lock_version == item.lock_version
     ).values(
@@ -369,6 +417,8 @@ def create_reassessment(
         )
         revision.job_profile_id = base_record.job_profile_id
         context = {"record_id": base_record.id, "reassessment_id": revision.id, "position": basis["position"]}
+        if previous and previous.context.get("document"):
+            context["document"] = previous.context["document"]
         text = f"上传修订版并复评：{payload.filename}"
         if previous is None and item.title == "新对话":
             item.title = text[:42]
@@ -452,12 +502,26 @@ def preview_skill(payload: SkillImport, actor: ActorContext = Depends(signed_in)
     if actor.user.role != "admin":
         raise HTTPException(403, "只有管理员可以导入技能")
     try:
+        markdown = re.fullmatch(r"\s*---\r?\n(.*?)\r?\n---\r?\n(.*)", payload.definition, re.S)
+        header = markdown[1] if markdown else payload.definition
         if any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken, yaml.TagToken))
-               for token in yaml.scan(payload.definition)):
+               for token in yaml.scan(header)):
             raise ValueError("请使用普通 YAML 字段")
-        definition = yaml.safe_load(payload.definition)
+        definition = yaml.safe_load(header)
         if not isinstance(definition, dict):
             raise ValueError("请导入一个技能定义")
+        if markdown:
+            slug = str(definition.get("name") or "")
+            definition = {"slug": slug, "name": str(definition.get("title") or slug)[:50],
+                          "description": str(definition.get("description") or "")[:180],
+                          "instructions": markdown[2].strip()[:1000],
+                          "tools": [tool for tool in (definition.get("tools") or [])
+                                    if isinstance(tool, str) and tool in TOOL_NAMES][:5],
+                          "enabled": False}
+            if not definition["tools"]:
+                result = SkillInput.model_validate({**definition, "tools": ["read_document"]}).model_dump()
+                result["tools"] = []
+                return result
         return SkillInput.model_validate(definition).model_dump()
     except (yaml.YAMLError, ValueError, RecursionError) as exc:
         raise HTTPException(422, "技能定义无效，请核对字段、格式和工具名称") from exc
