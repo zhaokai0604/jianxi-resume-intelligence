@@ -1,7 +1,7 @@
 <script setup>
 import {
   ArrowRight, ArrowUp, BriefcaseBusiness, FileText, GraduationCap, LayoutGrid, Menu,
-  MessageSquare, MoreHorizontal, Paperclip, Plus, Search, Settings, Sparkles, UserRound, Wrench, X,
+  Brain, MessageSquare, MoreHorizontal, Paperclip, Plus, Search, Settings, Sparkles, UserRound, Wrench, X,
 } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -640,21 +640,35 @@ onBeforeUnmount(() => {
         </div>
       </dialog>
 
-      <dialog ref="memoryDialog" aria-labelledby="memory-dialog-title" class="employment-dialog">
+      <dialog ref="memoryDialog" aria-labelledby="memory-dialog-title" class="employment-dialog memory-dialog"
+        @click.self="memoryDialog.close()">
         <section class="employment-dialog-body memory-panel">
           <div class="dialog-heading">
-            <h2 id="memory-dialog-title">求职记忆</h2>
-            <button type="button" class="employment-button" aria-label="关闭求职记忆" @click="memoryDialog.close()"><X :size="18" /></button>
+            <div class="memory-heading">
+              <span class="memory-icon"><Brain :size="22" /></span>
+              <div>
+                <h2 id="memory-dialog-title">求职记忆</h2>
+                <p>管理你确认保存的求职偏好和脱敏经历。</p>
+              </div>
+            </div>
+            <button type="button" class="employment-button memory-close" aria-label="关闭求职记忆" @click="memoryDialog.close()"><X :size="18" /></button>
           </div>
-          <p>只保存你确认过的求职偏好和脱敏经历。关闭后暂停使用和添加，已有条目仍可删除。</p>
-          <label class="memory-checkbox">
-            <input type="checkbox" :checked="memoryState.enabled" :disabled="memoryBusy"
-              @change="changeMemory(() => employmentApi.memorySetting($event.target.checked))" />启用求职记忆
-          </label>
+          <button type="button" class="memory-setting" role="switch" aria-labelledby="memory-toggle-title"
+            aria-describedby="memory-toggle-detail" :aria-checked="memoryState.enabled" :disabled="memoryBusy"
+            @click="changeMemory(() => employmentApi.memorySetting(!memoryState.enabled))">
+            <span>
+              <strong id="memory-toggle-title">启用求职记忆</strong>
+              <small id="memory-toggle-detail">{{ memoryState.enabled ? '已保存的条目可在新对话中使用。' : '已暂停引用和添加，已有条目仍可删除。' }}</small>
+            </span>
+            <span class="memory-switch" aria-hidden="true"></span>
+          </button>
           <p v-if="memoryMessage" role="alert" class="skill-notice">{{ memoryMessage }}</p>
-          <ul v-if="memoryState.items.length" class="memory-list">
+          <div v-if="memoryState.items.length" class="memory-list-heading">
+            <h3>已保存的记忆</h3><span>{{ memoryState.items.length }} 条</span>
+          </div>
+          <ul v-if="memoryState.items.length" class="memory-list" aria-label="已保存的记忆">
             <li v-for="entry in memoryState.items" :key="entry.id">
-              <div><strong>{{ memoryLabels[entry.kind] }}</strong><p>{{ entry.content }}</p></div>
+              <div class="memory-entry"><strong>{{ memoryLabels[entry.kind] }}</strong><p>{{ entry.content }}</p></div>
               <div class="employment-actions">
                 <button v-if="memoryState.enabled" type="button" class="employment-button"
                   :aria-label="'编辑' + memoryLabels[entry.kind]" @click="memoryDraft = { kind: entry.kind, content: entry.content }">编辑</button>
@@ -663,8 +677,11 @@ onBeforeUnmount(() => {
               </div>
             </li>
           </ul>
-          <p v-else>还没有保存的记忆。可以在对话里说「记住目标岗位：软件测试」。</p>
-          <form v-if="memoryDraft && memoryState.enabled" class="thread-form"
+          <div v-else-if="!memoryDraft" class="memory-empty">
+            <strong>还没有保存的记忆</strong>
+            <p v-if="memoryState.enabled">可以在这里添加，也可以在对话中请助手记住你的目标岗位。</p>
+          </div>
+          <form v-if="memoryDraft && memoryState.enabled" class="thread-form memory-form"
             @submit.prevent="changeMemory(() => employmentApi.saveMemory(memoryDraft))">
             <label>类别<select v-model="memoryDraft.kind">
               <option v-for="(label, kind) in memoryLabels" :key="kind" :value="kind">{{ label }}</option>
@@ -675,9 +692,9 @@ onBeforeUnmount(() => {
               <button class="employment-button" type="button" @click="memoryDraft = null">取消编辑</button>
             </div>
           </form>
-          <div class="employment-actions">
-            <button v-if="memoryState.enabled && !memoryDraft" type="button" class="employment-button"
-              @click="memoryDraft = { kind: 'position', content: '' }">添加记忆</button>
+          <div v-if="(memoryState.enabled && !memoryDraft) || memoryState.items.length || clearMemory" class="employment-actions memory-actions">
+            <button v-if="memoryState.enabled && !memoryDraft" type="button" class="employment-button memory-add"
+              @click="memoryDraft = { kind: 'position', content: '' }"><Plus :size="16" />添加记忆</button>
             <button v-if="memoryState.items.length && !clearMemory" type="button" class="employment-button"
               @click="clearMemory = true">清空记忆</button>
             <button v-if="clearMemory" type="button" class="employment-button danger-action" :disabled="memoryBusy"
@@ -986,9 +1003,39 @@ onBeforeUnmount(() => {
 .thread-form input:not([type='checkbox']), .thread-form select { min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; }
 .thread-form p, .thread-form ul { margin: 0; }
 .memory-checkbox { display: flex; align-items: center; gap: 7px; }
-.memory-list { display: grid; gap: 6px; padding: 0; list-style: none; }
-.memory-list li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
-.memory-list li p { margin: 3px 0; }
+.memory-checkbox input { width: auto; margin: 0; }
+.memory-dialog { width: min(520px, calc(100% - 28px)); border-radius: 20px; }
+.memory-dialog::backdrop { background: #14284371; backdrop-filter: blur(3px); }
+.memory-panel { display: grid; gap: 15px; padding: clamp(16px, 5vw, 26px); }
+.memory-panel .dialog-heading { align-items: flex-start; margin: 0; }
+.memory-heading { display: flex; align-items: center; gap: 12px; }
+.memory-heading p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+.memory-icon { flex: 0 0 44px; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 12px; background: #eaf2fc; color: var(--accent); }
+.memory-close { flex: 0 0 36px; min-height: 36px; justify-content: center; padding: 0; border-color: transparent; }
+.memory-setting {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%;
+  padding: 13px 14px; border: 1px solid var(--line); border-radius: 12px; background: #f5f8fc;
+  color: var(--ink); text-align: left; font: inherit;
+}
+.memory-setting strong, .memory-setting small { display: block; }
+.memory-setting small { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.memory-switch { position: relative; flex: 0 0 42px; height: 24px; border-radius: 99px; background: #64748b; }
+.memory-switch::after { content: ''; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; background: #fff; border-radius: 50%; }
+.memory-setting[aria-checked="true"] .memory-switch { background: var(--accent); }
+.memory-setting[aria-checked="true"] .memory-switch::after { transform: translateX(18px); }
+.memory-list-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.memory-list-heading h3 { margin: 0; font-size: 14px; }
+.memory-list-heading span { color: var(--muted); font-size: 12px; }
+.memory-list { display: grid; gap: 6px; margin: -8px 0 0; padding: 0; list-style: none; }
+.memory-list li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.memory-entry { flex: 1 1 185px; min-width: 0; overflow-wrap: anywhere; }
+.memory-entry strong { color: var(--accent); font-size: 12px; }
+.memory-entry p { margin: 3px 0 0; }
+.memory-empty { padding: 16px 12px; border: 1px dashed var(--line); border-radius: 10px; text-align: center; font-size: 14px; }
+.memory-empty p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
+.memory-form { margin: 0; padding: 12px; background: #f5f8fc; border-radius: 10px; }
+.memory-actions { justify-content: flex-end; }
+.employment-button.memory-add { color: #fff; background: var(--accent); border-color: var(--accent); }
 .memory-card { max-width: 480px; padding: 10px 13px; border: 1px solid var(--line); border-radius: 9px; background: #f6faff; }
 .danger-action { color: #9a2222; border-color: #efcece; }
 .dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 11px; }
