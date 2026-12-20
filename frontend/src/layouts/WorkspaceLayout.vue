@@ -30,9 +30,10 @@ const platform = usePlatform()
 const route = useRoute()
 const sidebarOpen = ref(false)
 
-const showTopbar = computed(() => !['employment', 'dashboard', 'login', 'register'].includes(route.name))
+const showTopbar = computed(() => !['dashboard', 'login', 'register'].includes(route.name))
 const showHomeFooter = computed(() => route.name === 'dashboard')
 const showResumeDetailNav = computed(() => route.name === 'workspace-resume-detail')
+const analysisActive = computed(() => ['dashboard', 'single', 'batch', 'interview', 'tasks', 'reports', 'result'].includes(platform.activeTab))
 
 function closeSidebar() {
   sidebarOpen.value = false
@@ -75,8 +76,8 @@ watch(
           <section class="sidebar-panel">
             <span class="sidebar-label">求职工作台</span>
             <nav class="side-nav" aria-label="主导航">
-              <button :class="{ active: route.name === 'employment' }" @click="closeSidebar(); $router.push({ name: 'employment' })">
-                <Sparkles :size="17" />就业对话
+              <button @click="navigateTab('employment')">
+                <Sparkles :size="17" />返回就业对话
               </button>
               <button :class="{ active: platform.activeTab === 'history' }" @click="navigateTab('history')">
                 <History :size="17" />简历空间
@@ -86,7 +87,7 @@ watch(
               </button>
             </nav>
           </section>
-          <details class="sidebar-panel" :open="route.name !== 'employment'">
+          <details class="sidebar-panel" :open="analysisActive">
             <summary class="sidebar-label">分析与报告</summary>
             <nav class="side-nav" aria-label="分析与报告">
               <button :class="{ active: route.name === 'dashboard' }" @click="navigateTab('dashboard')">
@@ -117,8 +118,8 @@ watch(
             </nav>
           </details>
 
-          <section v-if="platform.isTeacherOrAdmin" class="sidebar-panel">
-            <span class="sidebar-label">指导端</span>
+          <details v-if="platform.isTeacherOrAdmin" class="sidebar-panel" :open="route.name?.startsWith('teacher-')">
+            <summary class="sidebar-label">教师指导</summary>
             <nav class="side-nav">
               <button :class="{ active: platform.activeTab === 'teacher-dashboard' }" @click="navigateTab('teacher-dashboard')">
                 <BarChart3 :size="17" />数据看板
@@ -130,10 +131,10 @@ watch(
                 <ClipboardList :size="17" />学生概览
               </button>
             </nav>
-          </section>
+          </details>
 
-          <section v-if="platform.isAdmin" class="sidebar-panel">
-            <span class="sidebar-label">管理后台</span>
+          <details v-if="platform.isAdmin" class="sidebar-panel" :open="route.name?.startsWith('admin-')">
+            <summary class="sidebar-label">管理后台</summary>
             <nav class="side-nav">
               <button :class="{ active: platform.activeTab === 'admin-users' }" @click="navigateTab('admin-users')">
                 <UsersRound :size="17" />用户管理
@@ -145,7 +146,7 @@ watch(
                 <ShieldCheck :size="17" />系统管理
               </button>
             </nav>
-          </section>
+          </details>
 
           <section class="sidebar-panel">
             <span class="sidebar-label">系统</span>

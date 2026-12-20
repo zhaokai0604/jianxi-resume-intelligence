@@ -216,6 +216,7 @@ function createPlatformStore(router, route) {
   const parentRecordLabel = ref('')
 
   const tabRouteMap = {
+    employment: { name: 'employment' },
     dashboard: { name: 'dashboard' },
     single: { name: 'workspace-analyze' },
     batch: { name: 'workspace-batch' },
@@ -396,6 +397,7 @@ function createPlatformStore(router, route) {
   const isTeacherTab = (tab) => ['teacher-dashboard', 'teacher-classes', 'teacher-records'].includes(tab)
 
   function routeToTab(currentRoute) {
+    if (currentRoute.name === 'employment') return 'employment'
     if (currentRoute.name === 'workspace-analyze') return 'single'
     if (currentRoute.name === 'workspace-batch') return 'batch'
     if (currentRoute.name === 'workspace-interview') return 'interview'
