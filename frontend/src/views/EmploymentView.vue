@@ -9,6 +9,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { analyzeResume, employmentApi, fetchHistory, fetchHistoryStatus } from '../api/client'
 import brandLogo from '../assets/jianxi-logo.png'
 import beianBadge from '../assets/beian-badge.png'
+import ReassessmentCard from '../components/ReassessmentCard.vue'
 import { usePlatform } from '../stores/platform'
 import { visibleWorkspaceGroups } from '../workspaceNavigation'
 
@@ -40,6 +41,8 @@ const skillDialog = ref(null)
 const skillNotice = ref('')
 const memoryDialog = ref(null)
 const threadDialog = ref(null)
+const reassessmentDialog = ref(null)
+const revisionFile = ref(null)
 const memoryState = ref({ enabled: false, items: [] })
 const memoryDraft = ref(null)
 const memoryMessage = ref('')
@@ -294,6 +297,13 @@ async function refreshThread(id, generation, initial = false) {
     const sentPosition = submittedPosition?.id === id ? submittedPosition.position : previousPosition
     if (!position.value || position.value === sentPosition) position.value = lastTurn.context.position
   }
+  if (lastTurn?.reassessment && (recordId.value === lastTurn.reassessment.before_id || !recordId.value)) {
+    recordId.value = lastTurn.reassessment.after_id
+    compareId.value = lastTurn.reassessment.before_id
+    position.value = lastTurn.reassessment.position
+    const records = await fetchHistory({ limit: 100, includeTotal: false }).catch(() => null)
+    if (records && generation === requestGeneration) resumes.value = readyRecords(records)
+  }
   await nextTick()
   if (following && messageList.value) messageList.value.scrollTop = messageList.value.scrollHeight
 }
@@ -407,6 +417,31 @@ async function upload(event) {
     if (generation === requestGeneration) showError(error)
   } finally {
     uploadBusy.value = false
+  }
+}
+
+function openReassessment() {
+  if (!recordId.value || busy.value || uploadBusy.value) return
+  revisionFile.value = null
+  reassessmentDialog.value.showModal()
+}
+
+async function uploadReassessment() {
+  const file = revisionFile.value
+  const baseId = recordId.value
+  if (!file || !baseId || busy.value) return
+  busy.value = true
+  notice.value = ''
+  reassessmentDialog.value.close()
+  try {
+    const conversationId = Number(route.params.conversationId) || await createConversation()
+    const generation = requestGeneration
+    await employmentApi.reassess(conversationId, file, baseId, requestId())
+    await Promise.all([refreshThread(conversationId, generation), refreshSidebar()])
+  } catch (error) {
+    showError(error)
+  } finally {
+    busy.value = false
   }
 }
 
@@ -587,6 +622,23 @@ onBeforeUnmount(() => {
         </div>
       </dialog>
 
+      <dialog ref="reassessmentDialog" class="employment-dialog thread-dialog" aria-labelledby="reassessment-title">
+        <div class="employment-dialog-body">
+          <div class="dialog-heading">
+            <h2 id="reassessment-title">上传修订版并复评</h2>
+            <button class="employment-button" type="button" aria-label="关闭复评窗口" @click="reassessmentDialog.close()"><X :size="18" /></button>
+          </div>
+          <p>原版：{{ activeResume?.filename || '当前关联的简历' }}</p>
+          <p>评价岗位：{{ activeResume?.target_position || '沿用原记录的通用评价' }}。两版会用相同的评分口径重新比较。</p>
+          <form class="thread-form" @submit.prevent="uploadReassessment">
+            <label>选择修订版简历
+              <input type="file" accept=".docx,.pdf" required @change="revisionFile = $event.target.files?.[0] || null" />
+            </label>
+            <button type="submit" class="employment-primary" :disabled="!revisionFile || busy">上传并复评</button>
+          </form>
+        </div>
+      </dialog>
+
       <dialog ref="memoryDialog" aria-labelledby="memory-dialog-title" class="employment-dialog">
         <section class="employment-dialog-body memory-panel">
           <div class="dialog-heading">
@@ -715,11 +767,15 @@ onBeforeUnmount(() => {
                 <summary>本轮参考了求职记忆</summary>
                 <ul><li v-for="entry in turn.memory_used" :key="entry.id">{{ memoryLabels[entry.kind] }} · {{ entry.content }}</li></ul>
               </details>
-              <p v-if="turn.status === 'pending'" role="status">{{ turn.answer ? '正在补充指导建议…' : '正在调用就业工具…' }}</p>
+              <p v-if="turn.status === 'pending'" role="status">{{
+                turn.skill.slug === 'reassessment' ? '正在按原岗位重新比较两个版本…' :
+                  turn.answer ? '正在补充指导建议…' : '正在调用就业工具…'
+              }}</p>
               <template v-else-if="turn.status !== 'complete'">
                 <p role="status">这条回复未完成。</p>
                 <button v-if="turn.id === latest?.id" class="employment-button" type="button" :disabled="busy" @click="retry(turn.id)">重试</button>
               </template>
+              <ReassessmentCard v-if="turn.reassessment" :result="turn.reassessment" />
               <details v-if="sources(turn).length || Object.keys(turn.evidence || {}).length">
                 <summary>查看调用依据</summary>
                 <ul>
@@ -754,6 +810,9 @@ onBeforeUnmount(() => {
               <Paperclip :size="16" />{{ uploadBusy ? '分析中…' : '上传简历' }}
               <input type="file" aria-label="上传简历" accept=".docx,.pdf" :disabled="uploadBusy" @change="upload" />
             </label>
+            <button v-if="recordId" type="button" class="employment-button context-button"
+              :disabled="busy || uploadBusy || threadLoading || latest?.status === 'pending'"
+              @click="openReassessment">上传新版复评</button>
             <label class="skill-picker"><Sparkles :size="15" aria-hidden="true" />
               <select v-model="selectedSkill" aria-label="选择 Skill"><option value="">自动选技能</option>
                 <option v-for="skill in enabledSkills" :key="skill.slug" :value="skill.slug">{{ skill.name }}</option>

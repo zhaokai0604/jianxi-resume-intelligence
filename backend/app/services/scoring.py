@@ -26,6 +26,8 @@ def analyze_resume(
     *,
     target_source_override: str | None = None,
     allow_detected: bool = True,
+    frozen_weights: dict[str, float] | None = None,
+    frozen_template: str = "",
 ) -> dict[str, Any]:
     from app.services.pipeline_utils import normalize_sections
 
@@ -37,6 +39,8 @@ def analyze_resume(
         job_description,
         target_source_override=target_source_override,
         allow_detected=allow_detected,
+        frozen_weights=frozen_weights,
+        frozen_template=frozen_template,
     )
     diagnosis = build_diagnosis(
         scored["scores"],

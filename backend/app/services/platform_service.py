@@ -480,12 +480,14 @@ def create_single_analysis_job(
     *,
     target_match_enabled: bool = False,
     stream: bool = False,
+    fixed_basis: dict[str, Any] | None = None,
+    commit: bool = True,
 ) -> AnalysisRecord:
     # 岗位是否参与分析必须由请求开关决定，不能由残留字符串或模板 ID 反推。
     target_match_enabled = bool(target_match_enabled)
     profile = (
         resolve_job_profile(db, ActorContext(user=user, guest_session_id=guest_session_id), job_profile_id)
-        if target_match_enabled
+        if target_match_enabled and fixed_basis is None
         else None
     )
     if target_match_enabled:
@@ -513,17 +515,15 @@ def create_single_analysis_job(
                     "enable_ai": enable_ai,
                     "stream": bool(stream),
                     "target_match_enabled": target_match_enabled,
+                    **({"reassessment_basis": fixed_basis} if fixed_basis is not None else {}),
                 }
             }
         ),
     )
     db.add(record)
-    db.commit()
-    db.refresh(record)
+    db.flush()
     if not record.root_record_id:
         record.root_record_id = record.id
-        db.commit()
-        db.refresh(record)
     db.add(
         UploadedFile(
             organization_id=organization_id_for_user(user),
@@ -536,8 +536,11 @@ def create_single_analysis_job(
             file_size=path.stat().st_size,
         )
     )
-    db.commit()
-    db.refresh(record)
+    if commit:
+        db.commit()
+        db.refresh(record)
+    else:
+        db.flush()
     return record
 
 
@@ -601,7 +604,19 @@ def process_single_analysis(record_id: int) -> None:
         target_position = record.target_position if target_match_enabled else ""
         job_description = record.job_description if target_match_enabled else ""
         try:
-            pipeline = _run_analysis_pipeline(path, target_position, job_description, enable_ai, profile)
+            basis = job_meta.get("reassessment_basis")
+            if isinstance(basis, dict):
+                from app.services.resume_reassessment import run_reassessment
+
+                parent = db.get(AnalysisRecord, record.parent_record_id) if record.parent_record_id else None
+                if not parent or parent.user_id != record.user_id or parent.organization_id != record.organization_id:
+                    raise ValueError("找不到原版简历记录，无法复评。")
+                original = get_source_resume_file(db, parent.id, parent.user_id)
+                if not original or not Path(original.stored_path).exists():
+                    raise ValueError("找不到原版简历文件，无法按同一口径复评。")
+                pipeline = run_reassessment(parent, record, Path(original.stored_path), path, basis)
+            else:
+                pipeline = _run_analysis_pipeline(path, target_position, job_description, enable_ai, profile)
             apply_pipeline_result_to_record(db, record, pipeline)
         except Exception as exc:
             record.status = "failed"

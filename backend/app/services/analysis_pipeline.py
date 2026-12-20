@@ -62,6 +62,7 @@ def run_analysis_pipeline(
     *,
     batch_file_count: int = 1,
     event_sink: EventSink | None = None,
+    fixed_basis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     def emit(event: str, data: dict[str, Any] | None = None) -> None:
         if event_sink:
@@ -87,7 +88,7 @@ def run_analysis_pipeline(
                 },
             )
     structured = parsed.get("structured") if isinstance(parsed.get("structured"), dict) else {}
-    market_match = select_job_for_resume(
+    market_match = {} if fixed_basis is not None else select_job_for_resume(
         str(parsed.get("raw_text") or ""),
         parsed.get("sections") if isinstance(parsed.get("sections"), dict) else {},
         target_position,
@@ -200,6 +201,8 @@ def run_analysis_pipeline(
         target_position,
         job_description,
         allow_detected=user_supplied_position,
+        frozen_weights=fixed_basis.get("weights") if fixed_basis is not None else None,
+        frozen_template=fixed_basis.get("template", "") if fixed_basis is not None else "",
     )
     # 最终安全闸：未填写目标岗位时，不能让解析出的「求职意向」重新成为采用岗位。
     # 这层保护防止后续评分/解析模块改动时再次出现静默套岗。
@@ -304,6 +307,12 @@ def run_analysis_pipeline(
     sections_payload["_structured_suggestions"] = result.get("structured_suggestions", [])
     sections_payload["_weight_template"] = result.get("weight_template", "default")
     sections_payload["_weights_used"] = result.get("weights_used", {})
+    sections_payload["_evaluation_basis"] = {
+        "position": target_position,
+        "description": job_description,
+        "weights": result.get("weights_used", {}),
+        "template": result.get("weight_template", "default"),
+    }
     sections_payload["_score_reliability"] = result.get("score_reliability", "normal")
     sections_payload["_layout_complexity"] = result.get("layout_complexity", parsed.get("layout_complexity", 0.0))
     sections_payload["_evidence_coverage"] = result.get("evidence_coverage", 0.0)

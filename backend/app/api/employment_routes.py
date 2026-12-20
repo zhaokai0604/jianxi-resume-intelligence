@@ -1,3 +1,5 @@
+import base64
+import binascii
 from datetime import timedelta
 from typing import Literal
 from uuid import UUID
@@ -10,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.actor import ActorContext, resolve_actor, scope_records
+from app.api.request_limits import enforce_upload_rate_limit
 from app.core.database import get_db
 from app.models.employment_agent import (
     EmploymentConversation,
@@ -21,7 +24,10 @@ from app.models.employment_agent import (
 from app.models.entities import AnalysisRecord
 from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, select_skill
 from app.services.employment_memory import memory_enabled, memory_payload, memory_scope, validate_memory
+from app.services.platform_service import create_single_analysis_job
 from app.services.rate_limit import check_rate_limit
+from app.services.resume_reassessment import original_basis
+from app.services.storage import remove_path, save_upload_bytes, validate_upload
 from app.utils.time import utc_now
 
 router = APIRouter(prefix="/employment")
@@ -74,6 +80,13 @@ class ConversationTitle(BaseModel):
     title: str = Field(min_length=1, max_length=80)
 
 
+class ReassessmentInput(BaseModel):
+    request_key: UUID
+    base_record_id: int = Field(gt=0)
+    filename: str = Field(min_length=1, max_length=255)
+    content_base64: str
+
+
 class MemorySetting(BaseModel):
     enabled: bool
 
@@ -120,7 +133,8 @@ def turn_payload(row, now=None):
         "id": row.id, "request_key": row.request_key, "text": row.user_text,
         "answer": row.answer, "status": status, "context": row.context,
         "skill": {key: row.skill_snapshot.get(key) for key in ("slug", "name", "version")},
-        "evidence": {key: value for key, value in row.evidence.items() if not key.startswith("memory_")},
+        "evidence": {key: value for key, value in row.evidence.items() if not key.startswith("memory_") and key != "reassessment"},
+        "reassessment": row.evidence.get("reassessment"),
         "memory_proposal": row.evidence.get("memory_proposal"),
         "memory_proposals": row.evidence.get("memory_proposals", []),
         "memory_used": row.evidence.get("memory_used", []),
@@ -306,6 +320,66 @@ def create_turn(
                           user_text=payload.text, context=context, skill_snapshot=skill)
     db.add(turn)
     db.commit()
+    tasks.add_task(run_turn, turn.id, turn.attempt)
+    return turn_payload(turn)
+
+
+@router.post("/conversations/{conversation_id}/reassessments", status_code=202)
+def create_reassessment(
+    conversation_id: int, payload: ReassessmentInput, tasks: BackgroundTasks, request: Request,
+    actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db),
+):
+    item = find_conversation(db, actor, conversation_id)
+    previous = db.scalars(select(EmploymentTurn).where(
+        EmploymentTurn.conversation_id == item.id
+    ).order_by(EmploymentTurn.id.desc()).limit(1)).first()
+    existing = db.scalar(select(EmploymentTurn).where(
+        EmploymentTurn.conversation_id == item.id, EmploymentTurn.request_key == str(payload.request_key),
+    ))
+    if existing:
+        return turn_payload(existing)
+    if previous and turn_payload(previous)["status"] == "pending":
+        raise HTTPException(409, "请等待上一条消息完成")
+    base_record = scope_records(db.query(AnalysisRecord), actor).filter(
+        AnalysisRecord.id == payload.base_record_id, AnalysisRecord.status == "success",
+    ).first()
+    if not base_record:
+        raise HTTPException(404, "找不到可用的原版简历")
+    enforce_upload_rate_limit(request, actor)
+    try:
+        data = base64.b64decode(payload.content_base64, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise HTTPException(400, "上传文件编码无效") from exc
+    validate_upload(payload.filename, len(data))
+    if not db.execute(update(EmploymentConversation).where(
+        EmploymentConversation.id == item.id, EmploymentConversation.lock_version == item.lock_version,
+    ).values(lock_version=EmploymentConversation.lock_version + 1, updated_at=utc_now())).rowcount:
+        raise HTTPException(409, "会话刚刚更新，请重试")
+    if previous and previous.status == "pending":
+        db.execute(update(EmploymentTurn).where(
+            EmploymentTurn.id == previous.id, EmploymentTurn.status == "pending", EmploymentTurn.updated_at < utc_now() - LEASE,
+        ).values(status="interrupted"))
+    saved = save_upload_bytes(data, payload.filename)
+    try:
+        basis = original_basis(base_record)
+        revision = create_single_analysis_job(
+            db, actor.user, saved, payload.filename, basis["position"], basis["description"], False,
+            parent_record_id=base_record.id, target_match_enabled=bool(basis["position"] or basis["description"]),
+            fixed_basis=basis, commit=False,
+        )
+        revision.job_profile_id = base_record.job_profile_id
+        context = {"record_id": base_record.id, "reassessment_id": revision.id, "position": basis["position"]}
+        text = f"上传修订版并复评：{payload.filename}"
+        if previous is None and item.title == "新对话":
+            item.title = text[:42]
+        turn = EmploymentTurn(conversation_id=item.id, request_key=str(payload.request_key), user_text=text,
+                              context=context, skill_snapshot={"slug": "reassessment", "name": "简历复评", "version": 1})
+        db.add(turn)
+        db.commit()
+    except Exception:
+        db.rollback()
+        remove_path(saved)
+        raise
     tasks.add_task(run_turn, turn.id, turn.attempt)
     return turn_payload(turn)
 

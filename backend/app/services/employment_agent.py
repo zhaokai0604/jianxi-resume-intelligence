@@ -25,7 +25,7 @@ from app.services.interview_engine import build_interview_prep
 from app.services.job_market import list_public_jobs
 from app.services.job_profile_presets import list_job_profile_presets
 from app.services.match_engine import match_job
-from app.services.platform_service import build_version_compare
+from app.services.platform_service import build_version_compare, process_single_analysis
 from app.services.runtime_config import get_ai_runtime_config
 from app.utils.json_tools import loads
 from app.utils.time import utc_now
@@ -456,6 +456,42 @@ def persist_turn(turn_id, attempt, values):
         return bool(changed)
 
 
+def finish_reassessment(turn_id, attempt, context, user_id, org_id):
+    revision_id = context["reassessment_id"]
+    with SessionLocal() as db:
+        revision = db.get(AnalysisRecord, revision_id)
+        if (not revision or revision.user_id != user_id or revision.organization_id != org_id
+                or revision.parent_record_id != context.get("record_id")):
+            persist_turn(turn_id, attempt, {"status": "failed", "answer": "找不到这次复评的简历记录。"})
+            return
+        if revision.status == "failed":
+            revision.status = "processing"
+            db.commit()
+    process_single_analysis(revision_id)
+    with SessionLocal() as db:
+        revision = db.get(AnalysisRecord, revision_id)
+        report = loads(revision.sections_json, {}).get("_reassessment") if revision and revision.status == "success" else None
+        error = revision.error_message if revision else ""
+    if not report:
+        persist_turn(turn_id, attempt, {"status": "failed", "answer": error or "复评未完成，请重试。"})
+        return
+    change = report["delta"]
+    outcome = "持平" if not change else f"{'提高' if change > 0 else '下降'} {abs(change):.1f} 分"
+    answer = (f"已按「{report['position'] or '通用简历评价'}」完成同口径复评。"
+              f"原版 {report['before_score']:.1f} 分，修订版 {report['after_score']:.1f} 分，{outcome}。"
+              "下方列出了原文改动及各维度对总分的影响。")
+    strongest_gain = next((item for item in report["dimensions"] if item["contribution"] > 0), None)
+    strongest_drop = next((item for item in report["dimensions"] if item["contribution"] < 0), None)
+    if strongest_gain:
+        answer += f"\n\n提升最多的是{strongest_gain['name']}，对总分贡献 +{strongest_gain['contribution']:.2f} 分。"
+    if strongest_drop:
+        answer += f"\n\n下降最多的是{strongest_drop['name']}，对总分影响 {strongest_drop['contribution']:.2f} 分。"
+    persist_turn(turn_id, attempt, {
+        "status": "complete", "answer": answer, "evidence": {"reassessment": report},
+        "context": {"record_id": report["after_id"], "compare_record_id": report["before_id"], "position": report["position"]},
+    })
+
+
 async def run_turn(turn_id, attempt):
     with SessionLocal() as db:
         turn = db.get(EmploymentTurn, turn_id)
@@ -467,9 +503,12 @@ async def run_turn(turn_id, attempt):
             return
         user_id, org_id = user.id, conversation.organization_id
         context, skill, message = dict(turn.context), turn.skill_snapshot, turn.user_text
-        proposal = memory_proposal(message)
+        proposal = None if skill["slug"] == "reassessment" else memory_proposal(message)
         enabled = memory_enabled(db, user_id, org_id) if proposal is not None else None
-        memories = recall_memory(db, user_id, org_id) if proposal is None else {}
+        memories = recall_memory(db, user_id, org_id) if proposal is None and skill["slug"] != "reassessment" else {}
+    if skill["slug"] == "reassessment":
+        await anyio.to_thread.run_sync(finish_reassessment, turn_id, attempt, context, user_id, org_id)
+        return
     if proposal is not None:
         proposal_evidence = {"memory_proposals": proposal} if isinstance(proposal, list) else {"memory_proposal": proposal}
         answer = (

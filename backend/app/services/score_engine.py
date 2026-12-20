@@ -202,6 +202,8 @@ def score_resume(
     *,
     target_source_override: str | None = None,
     allow_detected: bool = True,
+    frozen_weights: dict[str, float] | None = None,
+    frozen_template: str = "",
 ) -> dict[str, Any]:
     from app.services.match_engine import match_job
 
@@ -231,8 +233,11 @@ def score_resume(
         sections=sections,
         structured=structured if isinstance(structured, dict) else None,
     )
-    weights, weight_template = resolve_weights(match_result.get("profile") or "")
-    if not match_result.get("score_policy"):
+    weights, weight_template = (
+        (frozen_weights, frozen_template or "default")
+        if frozen_weights else resolve_weights(match_result.get("profile") or "")
+    )
+    if not frozen_weights and not match_result.get("score_policy"):
         # 目标或职位要求缺失时，匹配接口的占位分不参与综合评分。
         weights = {key: value for key, value in weights.items() if key != "job_match"}
         if not any(weights.values()):

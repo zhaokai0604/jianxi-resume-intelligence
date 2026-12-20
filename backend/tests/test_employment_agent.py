@@ -1,5 +1,9 @@
+import base64
 from datetime import timedelta
+from io import BytesIO
 from uuid import uuid4
+
+from docx import Document
 
 from app.core.database import SessionLocal
 from app.models.employment_agent import EmploymentTurn
@@ -7,7 +11,7 @@ from app.models.entities import AnalysisRecord, User
 from app.services import employment_agent
 from app.services.employment_coaching import update_coaching_facts
 from app.services.employment_memory import memory_proposal
-from app.utils.json_tools import dumps
+from app.utils.json_tools import dumps, loads
 from app.utils.time import utc_now
 
 
@@ -235,3 +239,60 @@ def test_compound_memory_splits_into_confirmable_items():
         {"kind": "position", "content": "设备维修"},
         {"kind": "stage", "content": "实习"},
     ]
+
+
+def test_conversation_reassesses_same_job_and_original_weights(client, monkeypatch):
+    login(client)
+
+    def encoded_resume(project_lines):
+        doc = Document()
+        for line in [
+            "个人简历", "匿名学生  邮箱 student@example.org", "求职意向：软件测试",
+            "教育经历", "2023.09—2026.06 某高职院校 软件技术 专科", "项目经历", *project_lines,
+            "技能证书", "熟悉 SQL 与 Linux 常用命令，接触过 Postman。",
+        ]:
+            doc.add_paragraph(line)
+        stream = BytesIO()
+        doc.save(stream)
+        return base64.b64encode(stream.getvalue()).decode()
+
+    baseline = client.post("/api/resumes/analyze-direct", json={
+        "filename": "脱敏原版简历.docx", "content_base64": encoded_resume(["参与商城系统实训，负责系统测试。"]),
+        "target_position": "软件测试", "job_description": "需要功能测试、SQL、Postman 接口测试和缺陷记录。",
+        "target_match_enabled": True, "enable_ai": False,
+    })
+    assert baseline.status_code == 200, baseline.text
+    base_id = baseline.json()["record_id"]
+    with SessionLocal() as db:
+        base = db.get(AnalysisRecord, base_id)
+        assert base.status == "success"
+        raw_basis = loads(base.sections_json, {})["_evaluation_basis"]
+    assert raw_basis["weights"]["experience_match"] > 0
+    monkeypatch.setattr("app.services.score_engine.resolve_weights", lambda _: (_ for _ in ()).throw(
+        AssertionError("复评必须直接使用原记录权重")
+    ))
+    thread = "/api/employment/conversations/" + str(client.post("/api/employment/conversations").json()["id"])
+    payload = {
+        "request_key": str(uuid4()), "base_record_id": base_id, "filename": "脱敏修订版简历.docx",
+        "content_base64": encoded_resume([
+            "使用 Postman 测试商城登录和下单接口，编写了12条测试用例。",
+            "记录3个缺陷，与同学确认原因后完成回归复测，形成测试报告。",
+        ]),
+    }
+    response = client.post(thread + "/reassessments", json=payload)
+    assert response.status_code == 202, response.text
+    turn = client.get(thread).json()["turns"][0]
+    assert turn["status"] == "complete", turn
+    result = turn["reassessment"]
+    assert result["before_id"] == base_id and result["position"] == "软件测试"
+    assert result["used_original_weights"] and result["after_version"] == 2
+    assert any("Postman" in change["after"] for change in result["changes"])
+    assert any(item["reasons"] and item["delta"] for item in result["dimensions"])
+    assert turn["context"]["record_id"] == result["after_id"]
+    with SessionLocal() as db:
+        revision = db.get(AnalysisRecord, result["after_id"])
+        assert revision.parent_record_id == base_id and revision.root_record_id == base_id
+        assert loads(revision.sections_json, {})["_evaluation_basis"] == raw_basis
+    replay = client.post(thread + "/reassessments", json=payload)
+    assert replay.json()["id"] == turn["id"]
+    assert len(client.get(thread).json()["turns"]) == 1
