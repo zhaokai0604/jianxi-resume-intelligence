@@ -1,5 +1,6 @@
 <script setup>
 import { ArrowRight, FileDiff } from 'lucide-vue-next'
+import RoleEvidenceCard from './RoleEvidenceCard.vue'
 
 defineProps({ result: { type: Object, required: true } })
 
@@ -62,6 +63,7 @@ const changeTypes = { replace: '改写', insert: '新增', delete: '删减' }
       <p v-else>可比栏目中未检测到明显的正文改动。</p>
       <p>这里最多展示 8 处主要栏目改动。分数反映简历呈现的证据，实际能力仍需通过经历和成果验证。</p>
     </details>
+    <RoleEvidenceCard v-if="result.role_review" :review="result.role_review" />
     <RouterLink :to="{ name: 'workspace-resume-detail', params: { recordId: result.after_id } }">打开新版诊断与报告</RouterLink>
   </section>
 </template>

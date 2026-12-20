@@ -11,6 +11,7 @@ from app.models.entities import AnalysisRecord, User
 from app.services import employment_agent
 from app.services.employment_coaching import update_coaching_facts
 from app.services.employment_memory import memory_proposal
+from app.services.employment_standards import review_resume
 from app.utils.json_tools import dumps, loads
 from app.utils.time import utc_now
 
@@ -286,6 +287,8 @@ def test_conversation_reassesses_same_job_and_original_weights(client, monkeypat
     result = turn["reassessment"]
     assert result["before_id"] == base_id and result["position"] == "软件测试"
     assert result["used_original_weights"] and result["after_version"] == 2
+    assert result["role_review"]["profile"] == "software-testing"
+    assert all(row["before_level"] for row in result["role_review"]["rows"])
     assert any("Postman" in change["after"] for change in result["changes"])
     assert any(item["reasons"] and item["delta"] for item in result["dimensions"])
     assert turn["context"]["record_id"] == result["after_id"]
@@ -296,3 +299,43 @@ def test_conversation_reassesses_same_job_and_original_weights(client, monkeypat
     replay = client.post(thread + "/reassessments", json=payload)
     assert replay.json()["id"] == turn["id"]
     assert len(client.get(thread).json()["turns"]) == 1
+
+
+def test_public_guidance_covers_three_roles_and_keeps_unlisted_roles_open(client, monkeypatch):
+    login(client)
+    monkeypatch.setattr(employment_agent, "search_web", lambda *_: {"status": "empty", "items": []})
+    cases = (
+        ("软件测试", "software-testing", "编写登录模块测试用例并提交测试报告。", "onetonline.org"),
+        ("设备运维", "equipment-maintenance", "使用万用表完成设备点检并填写点检表。", "mohrss.gov.cn"),
+        ("电商运营", "ecommerce-operations", "完成商品上架并交付商品页。", "mohrss.gov.cn"),
+        ("冷链配送助理", "general", "使用温度记录仪核对冷链交接并归档点检表。", ""),
+    )
+    for position, profile, evidence, domain in cases:
+        with SessionLocal() as db:
+            user = db.query(User).filter(User.username == "sysadmin").one()
+            row = AnalysisRecord(user_id=user.id, organization_id=user.organization_id,
+                                 original_filename="合成简历.docx", target_position=position,
+                                 job_description="冷链交接" if profile == "general" else "",
+                                 sections_json=dumps({"projects": [evidence], "skills": ["暂无相关职业技能证书"]}))
+            db.add(row)
+            db.commit()
+            record_id = row.id
+        path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
+        message = "请诊断我的简历并指出还需要补的证据。"
+        if profile == "general":
+            message += "招聘要求：冷链交接、温度记录。"
+        posted = client.post(path + "/turns", json={"request_key": str(uuid4()), "text": message,
+                                                   "record_id": record_id, "position": position})
+        assert posted.status_code == 202
+        turn = client.get(path).json()["turns"][0]
+        result = turn["evidence"]["read_diagnosis"]["role_review"]
+        assert result["profile"] == profile
+        assert any(entry["excerpt"] == evidence for entry in result["rows"])
+        assert all(entry["question"] and entry["suggestion"] for entry in result["rows"])
+        assert next(entry for entry in result["rows"] if entry["key"] == "certificate")["level"] == "待补充"
+        if domain:
+            assert any(domain in entry["source"]["url"] for entry in result["rows"])
+        else:
+            assert any(entry["requirement"] == "冷链交接" for entry in result["rows"])
+    generic = review_resume("新工种", {}, web=[{"title": "新工种", "type": "相关岗位资料"}])
+    assert generic["profile"] == "general" and all(row["level"] == "待补充" for row in generic["rows"])

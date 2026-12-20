@@ -20,6 +20,7 @@ from app.models.entities import AnalysisRecord, JobProfile, User
 from app.services.ai_http import get_ai_session
 from app.services.employment_coaching import coaching_reply, update_coaching_facts
 from app.services.employment_memory import memory_enabled, memory_proposal, recall_memory
+from app.services.employment_standards import review_resume
 from app.services.external_evidence import build_external_evidence
 from app.services.interview_engine import build_interview_prep
 from app.services.job_market import list_public_jobs
@@ -41,7 +42,8 @@ BUILTIN_SKILLS = [
     {"slug": "interview", "name": "面试训练", "description": "依据岗位生成面试练习题",
      "keywords": ["面试", "出题", "面试题"], "tools": ["search_jobs", "search_public_jobs", "prepare_interview"]},
 ]
-BUILTIN_SKILLS = [{**skill, "instructions": "", "version": 1, "builtin": True, "enabled": True} for skill in BUILTIN_SKILLS]
+BUILTIN_SKILLS = [{**skill, "instructions": "", "version": 2 if skill["slug"] == "resume-review" else 1,
+                   "builtin": True, "enabled": True} for skill in BUILTIN_SKILLS]
 
 
 def public_label(value, limit=60):
@@ -74,6 +76,8 @@ def select_skill(skills, explicit, text, context, previous):
             if skill["slug"] == explicit:
                 return skill
         raise ValueError("技能已停用或不存在")
+    if context.get("record_id") and re.search(r"(?:诊断|评估|修改|看).{0,8}简历|简历.{0,8}(?:诊断|改写|修改|建议|评估)|复评", text):
+        return BUILTIN_SKILLS[1]
     matches = [(sum(len(word) for word in skill["keywords"] if word in text), skill) for skill in skills]
     hits, chosen = max(matches, key=lambda item: (item[0], not item[1]["builtin"]))
     if hits:
@@ -267,6 +271,20 @@ def make_mcp_server(user_id, org_id, context, allowed):
                     "original": original,
                     "missing_skills": (match.get("missing_keywords") or [])[:5],
                     "external": build_external_evidence({"sections": sections, "parse_quality": sections.get("_parse_quality")})}
+            result["review_inputs"] = {
+                "sections": {key: sections.get(key, []) for key in ("internship", "projects", "campus", "skills", "awards")},
+                "jd": ((sections.get("_evaluation_basis") or {}).get("description") or row.job_description)
+                if not context.get("position") or context["position"] == row.target_position else "",
+            }
+            market = sections.get("_job_market_match") or {}
+            saved_source = (sections.get("_evaluation_basis") or {}).get("requirement_source")
+            if saved_source:
+                result["review_inputs"]["source"] = saved_source
+            elif market.get("adopted_as_target"):
+                result["review_inputs"]["source"] = {
+                    "title": market.get("target_position") or "已核验岗位",
+                    "url": clean_url(market.get("source_url") or ""), "type": "已核验招聘",
+                }
             if context.get("jd"):
                 resume_sections = {key: value for key, value in sections.items()
                                    if not key.startswith("_") and isinstance(value, list)}
@@ -348,7 +366,7 @@ def local_answer(evidence, context, message, coaching=None):
     if position:
         parts.append(f"当前目标岗位为「{position}」。")
     if coaching and coaching["facts"]:
-        parts.append(coaching_reply(diagnosis.get("original", ""), coaching["facts"], coaching["changes"], message))
+        parts.append(coaching_reply(diagnosis.get("original", ""), coaching["facts"], coaching["changes"], message, coaching["review"]))
         return "\n\n".join(parts)
     if job.get("items"):
         parts.append("岗位库依据\n" + "\n".join(
@@ -368,7 +386,7 @@ def local_answer(evidence, context, message, coaching=None):
         if position and diagnosis["position"] and position != diagnosis["position"]:
             parts.append(f"这条诊断来自「{diagnosis['position']}」的分析记录。")
         if coaching:
-            parts.append(coaching_reply(diagnosis.get("original", ""), [], [], message))
+            parts.append(coaching_reply(diagnosis.get("original", ""), [], [], message, coaching["review"]))
         else:
             issues = [line for line in diagnosis["diagnosis"] if isinstance(line, str) and line]
             if issues:
@@ -503,6 +521,8 @@ async def run_turn(turn_id, attempt):
             return
         user_id, org_id = user.id, conversation.organization_id
         context, skill, message = dict(turn.context), turn.skill_snapshot, turn.user_text
+        linked_record = owned_record(db, user_id, org_id, context.get("record_id")) if skill["slug"] == "resume-review" else None
+        linked_position = linked_record.target_position if linked_record else ""
         proposal = None if skill["slug"] == "reassessment" else memory_proposal(message)
         enabled = memory_enabled(db, user_id, org_id) if proposal is not None else None
         memories = recall_memory(db, user_id, org_id) if proposal is None and skill["slug"] != "reassessment" else {}
@@ -528,22 +548,32 @@ async def run_turn(turn_id, attempt):
     if jd:
         context["jd"] = jd[1]
     effective = dict(context)
+    if not effective.get("position") and linked_position:
+        effective["position"] = linked_position
     recalled = []
     for kind in ("position", "region"):
-        if not context.get(kind) and kind in memories:
+        if not effective.get(kind) and kind in memories:
             effective[kind] = memories[kind]["content"]
             recalled.append(memories[kind])
     try:
         evidence = await gather_evidence(user_id, org_id, effective, skill)
         coaching = None
         if skill["slug"] == "resume-review" and evidence.get("read_diagnosis", {}).get("status") == "ok":
+            diagnosis = evidence["read_diagnosis"]
             facts = context.get("coaching_facts") or []
             changes = []
             if context.get("coaching_active") or re.match(r"^\s*我(?:用|负责|独立|完成|做过|参与)", message):
                 facts, changes = update_coaching_facts(message, facts)
             context["coaching_facts"] = facts
             context["coaching_active"] = True
-            coaching = {"facts": facts, "changes": changes}
+            inputs = diagnosis.get("review_inputs") or {}
+            target = effective.get("position") or diagnosis["position"] or ""
+            review = review_resume(target, inputs.get("sections") or {}, jd=effective.get("jd") or inputs.get("jd") or "",
+                                   jobs=evidence.get("search_jobs", {}).get("items", ()),
+                                   web=evidence.get("search_public_jobs", {}).get("items", ()), facts=facts,
+                                   jd_source=None if effective.get("jd") else inputs.get("source"))
+            diagnosis["role_review"] = review
+            coaching = {"facts": facts, "changes": changes, "review": review}
         answer = local_answer(evidence, effective, message, coaching)
         if skill["slug"] == "job-search" and "stage" in memories:
             stage = memories["stage"]
@@ -559,7 +589,7 @@ async def run_turn(turn_id, attempt):
             if relevant:
                 answer = relevant[0] + "\n\n" + answer.replace("\n\n" + relevant[0], "", 1)
                 recalled.append(guidance)
-        visible_evidence = {tool: {key: value for key, value in result.items() if key != "external"}
+        visible_evidence = {tool: {key: value for key, value in result.items() if key not in {"external", "review_inputs"}}
                             for tool, result in evidence.items()}
         if recalled:
             visible_evidence["memory_used"] = [

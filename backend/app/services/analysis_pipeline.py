@@ -313,6 +313,8 @@ def run_analysis_pipeline(
         "weights": result.get("weights_used", {}),
         "template": result.get("weight_template", "default"),
     }
+    if fixed_basis and fixed_basis.get("requirement_source"):
+        sections_payload["_evaluation_basis"]["requirement_source"] = fixed_basis["requirement_source"]
     sections_payload["_score_reliability"] = result.get("score_reliability", "normal")
     sections_payload["_layout_complexity"] = result.get("layout_complexity", parsed.get("layout_complexity", 0.0))
     sections_payload["_evidence_coverage"] = result.get("evidence_coverage", 0.0)

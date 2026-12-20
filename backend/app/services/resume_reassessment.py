@@ -5,6 +5,7 @@ from math import isfinite
 from pathlib import Path
 
 from app.services.analysis_pipeline import run_analysis_pipeline
+from app.services.employment_standards import review_resume
 from app.services.score_engine import SECTION_LABELS, WEIGHTS, label_for_score
 from app.utils.json_tools import loads
 
@@ -32,8 +33,14 @@ def original_basis(record):
     description = snapshot.get("description")
     if description is None:
         description = market.get("job_description") if market.get("adopted_as_target") else record.job_description
-    return {"position": record.target_position or "", "description": description or "", "weights": weights,
-            "template": snapshot.get("template") or sections.get("_weight_template") or "default"}
+    basis = {"position": record.target_position or "", "description": description or "", "weights": weights,
+             "template": snapshot.get("template") or sections.get("_weight_template") or "default"}
+    if snapshot.get("requirement_source"):
+        basis["requirement_source"] = snapshot["requirement_source"]
+    elif market.get("adopted_as_target"):
+        basis["requirement_source"] = {"title": record.target_position, "url": market.get("source_url") or "",
+                                       "type": "已核验招聘"}
+    return basis
 
 
 def section_changes(before, after):
@@ -95,6 +102,12 @@ def compare_results(base_record, revision, original, updated, basis, used_origin
                            "weight": round(weight * 100, 2), "contribution": round(delta * weight, 2), "reasons": details})
     total_delta = round(new["total_score"] - old["total_score"], 1)
     reliability_warning = "low" in (old["parse_quality"], new["parse_quality"])
+    old_review = review_resume(basis["position"], old_sections, jd=basis["description"], jd_source=basis.get("requirement_source"))
+    revised_review = review_resume(basis["position"], new_sections, jd=basis["description"], jd_source=basis.get("requirement_source"))
+    old_rows = {row["key"]: row for row in old_review["rows"]}
+    for row in revised_review["rows"]:
+        row["before_level"] = old_rows[row["key"]]["level"]
+        row["before_excerpt"] = old_rows[row["key"]]["excerpt"]
     return {
         "position": basis["position"], "before_id": base_record.id, "after_id": revision.id,
         "before_version": base_record.version_no, "after_version": revision.version_no,
@@ -103,6 +116,7 @@ def compare_results(base_record, revision, original, updated, basis, used_origin
         "dimensions": sorted(dimensions, key=lambda item: abs(item["contribution"]), reverse=True),
         "changes": section_changes(old_sections, new_sections), "parse_warning": reliability_warning,
         "adjustment": round(total_delta - sum(item["contribution"] for item in dimensions), 2),
+        "role_review": revised_review,
     }
 
 

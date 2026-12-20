@@ -10,6 +10,7 @@ import { analyzeResume, employmentApi, fetchHistory, fetchHistoryStatus } from '
 import brandLogo from '../assets/jianxi-logo.png'
 import beianBadge from '../assets/beian-badge.png'
 import ReassessmentCard from '../components/ReassessmentCard.vue'
+import RoleEvidenceCard from '../components/RoleEvidenceCard.vue'
 import { usePlatform } from '../stores/platform'
 import { visibleWorkspaceGroups } from '../workspaceNavigation'
 
@@ -776,6 +777,7 @@ onBeforeUnmount(() => {
                 <button v-if="turn.id === latest?.id" class="employment-button" type="button" :disabled="busy" @click="retry(turn.id)">重试</button>
               </template>
               <ReassessmentCard v-if="turn.reassessment" :result="turn.reassessment" />
+              <RoleEvidenceCard v-if="turn.evidence?.read_diagnosis?.role_review" :review="turn.evidence.read_diagnosis.role_review" />
               <details v-if="sources(turn).length || Object.keys(turn.evidence || {}).length">
                 <summary>查看调用依据</summary>
                 <ul>

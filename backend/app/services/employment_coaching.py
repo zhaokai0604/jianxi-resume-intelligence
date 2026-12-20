@@ -48,19 +48,32 @@ def update_coaching_facts(text: str, previous: list[str]) -> tuple[list[str], li
     return facts[-6:], changes[-6:]
 
 
-def coaching_reply(original: str, facts: list[str], changes: list[str], message: str) -> str:
+def coaching_reply(original: str, facts: list[str], changes: list[str], message: str, review: dict | None = None) -> str:
     reference = f"修改前\n「{original}」\n\n" if original else ""
+    rows = (review or {}).get("rows", [])
+    task_rows = [row for row in rows if row["key"] not in {"collaboration", "certificate"}
+                 and not row["key"].startswith("job-eligibility")]
+    priority = next((row for row in task_rows if row["level"] != "有成果记录线索"), None)
     if not facts:
+        if priority:
+            return (f"{reference}追问\n{priority['question']}\n\n补写建议\n{priority['suggestion']}\n"
+                    f"参考依据：{priority['source']['title']}。")
         return reference + (
             "追问\n这段项目或实训里，你本人负责了哪部分？说一下具体工具和操作即可。"
             "如果是小组项目，可以说明你独立完成的环节。"
         )
     evidence = "、".join(changes or facts)
     result = f"已记下你的补充（学生自述）\n{evidence}"
-    all_facts = "，".join(facts)
+    certificates = [fact for fact in facts if re.search(r"证书|资格证|考取|发证", fact)]
+    practice_facts = [fact for fact in facts if fact not in certificates]
+    if certificates:
+        result += "\n\n技能证书栏可单列「" + "、".join(certificates) + "」，请按实物核对全称、等级和发证信息。"
+    if not practice_facts:
+        return result + "\n\n追问\n有没有能展示相关技能的实训操作、项目任务或实际成果？"
+    all_facts = "，".join(practice_facts)
     wants_rewrite = bool(re.search(r"写进简历|合成一条|写成一句|给.{0,6}表述|改写|怎么写|优化", message))
-    if wants_rewrite or (_SCOPE.search(all_facts) and _RESULT.search(all_facts) and len(facts) >= 2):
-        polished = "，".join(re.sub(r"(?<![检预监])测了", "测试了", re.sub(r"^用(?!于)", "使用", fact)) for fact in facts)
+    if wants_rewrite or (_SCOPE.search(all_facts) and _RESULT.search(all_facts) and len(practice_facts) >= 2):
+        polished = "，".join(re.sub(r"(?<![检预监])测了", "测试了", re.sub(r"^用(?!于)", "使用", fact)) for fact in practice_facts)
         return f"{result}\n\n{reference}建议表述\n「{polished}。」\n\n请核对这些内容确实属于同一段经历，再写进简历。"
     if not _SCOPE.search(all_facts):
         question = "这项工作覆盖哪些具体模块、设备或任务？有准确记录的话，可以补数量和范围。"
@@ -70,4 +83,7 @@ def coaching_reply(original: str, facts: list[str], changes: list[str], message:
         question = "这项工作留下了什么可核对的记录，比如点检表、交付物或验收记录？"
     else:
         question = "这项工作留下了什么记录或成果？如果有交接或反馈，可以说明你怎样跟进。"
+    if priority and task_rows:
+        remaining = next((row for row in task_rows if row["level"] != "有成果记录线索" and not row["student_report"]), priority)
+        question = remaining["question"]
     return f"{result}\n\n追问\n{question}"
