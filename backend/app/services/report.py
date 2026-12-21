@@ -1,11 +1,14 @@
 import re
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from app.core.config import settings
 from app.services.pipeline_utils import label_for_section
 from app.services.scoring import label_for_score
+
+_COMPARISON_SUFFIX = "_review_v2.docx"
 
 
 def export_stem(filename: str, fallback: str = "简历") -> str:
@@ -38,7 +41,7 @@ def generate_reports(
     selected = formats or ["docx", "pdf"]
     paths: dict[str, Path] = {}
     if "docx" in selected:
-        docx_path = settings.reports_dir / f"{stem}_comparison.docx"
+        docx_path = settings.reports_dir / f"{stem}{_COMPARISON_SUFFIX}"
         generate_docx_report(docx_path, filename, result)
         paths["docx"] = docx_path
     if "pdf" in selected:
@@ -50,6 +53,7 @@ def generate_reports(
 
 def record_to_report_payload(record: Any) -> dict[str, Any]:
     from app.api.serializers import public_analysis_mode_label
+    from app.services.optimized_resume import record_rewrite_preview
     from app.utils.json_tools import loads
 
     sections = loads(record.sections_json, {})
@@ -74,7 +78,8 @@ def record_to_report_payload(record: Any) -> dict[str, Any]:
         "diagnosis": loads(record.diagnosis_json, []),
         "suggestions": loads(record.suggestions_json, []),
         "structured_suggestions": sections.get("_structured_suggestions", []),
-        "rewrite_preview": sections.get("_rewrite_preview", {}),
+        "rewrite_preview": record_rewrite_preview(sections, sections.get("_rewrite_preview") or {},
+                                                  record.target_position or "", record.job_description or ""),
         "match_result": match_result,
         "job_market_match": sections.get("_job_market_match", {}),
         "analysis_mode": record.analysis_mode,
@@ -99,7 +104,7 @@ def ensure_report_file(record: Any, fmt: str) -> Path:
     stem = f"analysis_{record.id}"
     path = settings.reports_dir / f"{stem}.{fmt}"
     if fmt == "docx":
-        path = path.with_name(f"{stem}_comparison.docx")
+        path = path.with_name(f"{stem}{_COMPARISON_SUFFIX}")
     if path.exists():
         return path
     payload = record_to_report_payload(record)
@@ -180,7 +185,17 @@ def generate_docx_report(path: Path, filename: str, result: dict[str, Any]) -> N
     _add_job_market_basis_docx(doc, result.get("job_market_match") or {})
     _add_limits_docx(doc, result)
     _add_rewrite_comparison_docx(doc, result.get("rewrite_preview") or {})
-    doc.save(path)
+    _save_docx(doc, path)
+
+
+def _save_docx(doc: Any, path: Path) -> None:
+    with NamedTemporaryFile(dir=path.parent, suffix=".docx", delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        doc.save(temporary)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _add_scope_docx(doc: Any, result: dict[str, Any]) -> None:
@@ -539,19 +554,19 @@ def _add_rewrite_comparison_docx(doc: Any, preview: dict[str, Any]) -> None:
     optimized = preview.get("optimized_resume")
     if not isinstance(optimized, dict):
         optimized = {}
-    diffs = optimized.get("diffs", []) if optimized else preview.get("items") or []
-    rows = [
-        (
-            str(item.get("original") or "（原稿无对应语句）"),
-            str(item.get("optimized") or item.get("suggested"))
-            + ("\n" + str(item["advice"]) if item.get("advice") else ""),
-        )
-        for item in diffs
-        if isinstance(item, dict) and (item.get("optimized") or item.get("suggested"))
-    ]
-    doc.add_heading("优化前后对照", level=1)
+    rows = []
+    for item in optimized.get("diffs") or []:
+        if not isinstance(item, dict) or not item.get("original"):
+            continue
+        kind = item.get("change_type")
+        value = item.get("optimized") if kind in {"rewrite", "remove"} else None
+        if kind == "question" and item.get("question"):
+            value = "待确认：" + item["question"]
+        if value:
+            rows.append((item["original"], value))
+    doc.add_heading("修改建议对照", level=1)
     if not rows:
-        doc.add_paragraph("当前记录没有逐句改写项。")
+        doc.add_paragraph("当前没有需要列出的逐句修改或核实项。")
         return
     introduction = doc.add_paragraph("请核对修改后的表述，确保与实际经历一致。")
     introduction.paragraph_format.keep_with_next = True
@@ -581,21 +596,6 @@ def generate_rewrite_report(record_id: int, filename: str, rewrite_preview: dict
     target = rewrite_preview.get("target_position") or ""
     if target and target != "目标岗位":
         doc.add_paragraph(f"目标岗位：{target}")
-    external_suggestions = rewrite_preview.get("external_suggestions") or []
-    if external_suggestions:
-        doc.add_heading("AI 补充建议", level=1)
-        for suggestion in external_suggestions:
-            doc.add_paragraph(str(suggestion), style="List Bullet")
-    optimized = rewrite_preview.get("optimized_resume") or {}
-    guidance = optimized.get("vocational_guidance") or []
-    if guidance:
-        doc.add_heading("职业院校实践与技能建议", level=1)
-        for item in guidance:
-            paragraph = doc.add_paragraph(style="List Bullet")
-            paragraph.add_run(f"{item['section']}  ").bold = True
-            paragraph.add_run(item["advice"])
-    doc.add_heading("实习与实践量化建议", level=1)
-    doc.add_paragraph("根据真实记录补充任务数量、覆盖范围、耗时、质量变化或交付物。例如测试用例数、处理的数据量、完成的报告份数。没有可靠记录时可写明具体任务和方法，无须编造数字。")
     _add_rewrite_comparison_docx(doc, rewrite_preview)
-    doc.save(path)
+    _save_docx(doc, path)
     return path

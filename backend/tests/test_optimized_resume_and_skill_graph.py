@@ -11,16 +11,17 @@ def test_vocational_guidance_distinguishes_existing_evidence_from_missing():
             "awards": ["取得电工证"],
         },
         [],
+        target_position="设备运维技术员",
     )
     guidance = {item["section"]: item["advice"] for item in result["vocational_guidance"]}
     assert "本人分工" in guidance["实习实训"]
     assert "如做过" in guidance["项目经历"]
     assert "等级" in guidance["技能证书"]
-    assert "设备实训" in next(item["advice"] for item in result["diffs"] if item["original"] == "熟悉PLC编程")
-    assert "证书全称" in next(item["advice"] for item in result["diffs"] if item["original"] == "取得电工证")
+    assert any("PLC" in item.get("question", "") for item in result["diffs"] if item["original"] == "熟悉PLC编程")
+    assert not any(item["original"] == "取得电工证" for item in result["diffs"])
 
 
-def test_comparison_excludes_cosmetic_edits_and_adds_specific_detail_questions():
+def test_comparison_excludes_cosmetic_edits_and_clear_lines():
     result = build_optimized_resume(
         {
             "projects": [
@@ -36,8 +37,7 @@ def test_comparison_excludes_cosmetic_edits_and_adds_specific_detail_questions()
     assert "反馈给小组成员" in result["sections"]["projects"][1]
     assert result["sections"]["skills"] == ["Python基础语法：可编写简单程序。"]
     assert result["sections"]["awards"] == ["校级优秀学生干部；计算机一级证书。"]
-    assert any("清洗方法" in item.get("advice", "") for item in result["diffs"])
-    assert any("测试用例" in item.get("advice", "") for item in result["diffs"])
+    assert not result["diffs"]
 
 
 def test_optimized_resume_omits_academic_details_and_keeps_practical_facts():
@@ -121,6 +121,27 @@ def test_attach_optimized_resume_on_preview():
     )
     assert "optimized_resume" in preview
     assert preview["optimized_resume"]["diffs"]
+
+
+def test_comparison_preserves_verifiable_metrics_and_asks_about_the_target():
+    sections = {"projects": [
+        "GitHub github.com/example 项目 ThreshCoreGitee",
+        "▌ 项目经历",
+        "项目负责人",
+        "负责系统测试",
+        "负责架构与核心模块开发，将 Agent 编排和 MCP 工具接入运维处置流程，以白名单、",
+        "Maven1,054项测试（1,053通过、1跳过），JaCoCo指令覆盖率80.10%。",
+        "证书认证 本地回退。",
+        "使用 Postman 完成登录接口检查并提交测试记录。",
+    ], "awards": ["取得计算机一级证书"]}
+    result = build_optimized_resume(sections, [], target_position="软件测试助理", job_description="接口测试和缺陷记录")
+    rows = result["diffs"]
+    assert set(row["original"] for row in rows) == {"负责系统测试", sections["projects"][5]}
+    rewrite = next(row for row in rows if row["change_type"] == "rewrite")
+    assert rewrite["optimized"] == "Maven 共执行 1,054 项测试，其中 1,053 项通过、1 项跳过，JaCoCo 指令覆盖率为 80.10%。"
+    question = next(row for row in rows if row["change_type"] == "question")
+    assert "接口" in question["question"] and "实际执行" in question["question"]
+    assert result["change_count"] == result["question_count"] == 1
 
 
 def test_low_snr_evidence_and_penalty():

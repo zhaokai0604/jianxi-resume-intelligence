@@ -266,6 +266,8 @@ def run_analysis_pipeline(
         rewrite_preview,
         sections,
         skill_hints=skill_graph.get("hints") or [],
+        target_position=resolved_target,
+        job_description=job_description,
     )
     result["rewrite_preview"] = rewrite_preview
     result["skill_graph"] = skill_graph

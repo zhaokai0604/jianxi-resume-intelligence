@@ -899,14 +899,12 @@ def record_to_response(
         "job_market_match": job_market_match if isinstance(job_market_match, dict) else {},
     }
     if include_detail:
-        if isinstance(rewrite_preview, dict) and rewrite_preview.get("optimized_resume"):
-            from app.services.optimized_resume import attach_optimized_resume
+        if isinstance(rewrite_preview, dict) and (rewrite_preview or sections_payload):
+            from app.services.optimized_resume import record_rewrite_preview
 
-            source_sections = {
-                key: value for key, value in sections_payload.items()
-                if not str(key).startswith("_") and isinstance(value, list)
-            }
-            rewrite_preview = attach_optimized_resume(rewrite_preview, source_sections)
+            rewrite_preview = record_rewrite_preview(
+                sections_payload, rewrite_preview, record.target_position or "", record.job_description or "",
+            )
         scores = loads(record.scores_json, {})
         match_result = loads(record.match_result_json, {})
         if not isinstance(match_result, dict):
@@ -1307,7 +1305,7 @@ def refresh_rewrite_preview(record: AnalysisRecord, enable_ai: bool, db: Session
         line for values in sections.values() if isinstance(values, list) for line in values if str(line).strip()
     )
     evidence = build_evidence(sections, text)
-    from app.services.optimized_resume import attach_optimized_resume
+    from app.services.optimized_resume import record_rewrite_preview
     from app.services.skill_graph import build_skill_graph_hints
 
     rewrite_preview = build_rewrite_preview(sections, match_result, evidence, record.target_position)
@@ -1331,11 +1329,7 @@ def refresh_rewrite_preview(record: AnalysisRecord, enable_ai: bool, db: Session
         match_result.get("missing_keywords") or [],
         record.target_position or "",
     )
-    rewrite_preview = attach_optimized_resume(
-        rewrite_preview,
-        sections,
-        skill_hints=skill_graph.get("hints") or [],
-    )
+    rewrite_preview = record_rewrite_preview(sections_payload, rewrite_preview, record.target_position or "", record.job_description or "")
     template_recommendations = recommend_resume_templates(
         record.target_position,
         sections_payload.get("_weight_template", "default"),
@@ -1459,6 +1453,8 @@ def apply_recommended_job(
         rewrite_preview,
         sections,
         skill_hints=skill_graph.get("hints") or [],
+        target_position=position,
+        job_description=description,
     )
     template_recommendations = recommend_resume_templates(
         position,
@@ -1528,16 +1524,12 @@ def download_rewrite_report_file(record_id: int, request: Request, db: Session) 
         raise HTTPException(status_code=400, detail="分析未完成，暂无法导出诊断报告与建议。")
     sections = loads(record.sections_json, {})
     preview = sections.get("_rewrite_preview") if isinstance(sections, dict) else {}
-    has_optimized = isinstance(preview, dict) and isinstance(preview.get("optimized_resume"), dict)
-    if not isinstance(preview, dict) or (not preview.get("items") and not has_optimized):
+    if not isinstance(sections, dict) or not sections:
         raise HTTPException(status_code=400, detail="当前记录没有可用的诊断建议。")
-    from app.services.optimized_resume import attach_optimized_resume
+    from app.services.optimized_resume import record_rewrite_preview
 
-    source_sections = {
-        key: value for key, value in sections.items()
-        if not str(key).startswith("_") and isinstance(value, list)
-    }
-    preview = attach_optimized_resume(preview, source_sections)
+    preview = record_rewrite_preview(sections, preview if isinstance(preview, dict) else {},
+                                     record.target_position or "", record.job_description or "")
     path = generate_rewrite_report(record.id, record.original_filename, preview)
     safe_path = resolve_allowed_data_path(path)
     return FileResponse(
@@ -1555,12 +1547,13 @@ def download_report_file(report_id: int, request: Request, format: str, db: Sess
     if actor.is_guest and report.guest_session_id != actor.guest_session_id:
         raise HTTPException(status_code=404, detail="报告不存在。")
     record = db.query(AnalysisRecord).filter(AnalysisRecord.id == report.analysis_record_id).first()
-    if not Path(report.stored_path).exists():
+    if not Path(report.stored_path).exists() or format == "docx" and record:
         if not record:
             raise HTTPException(status_code=404, detail="报告文件不存在。")
         generated = ensure_report_file(record, format)
-        report.stored_path = str(generated)
-        db.commit()
+        if report.stored_path != str(generated):
+            report.stored_path = str(generated)
+            db.commit()
     path = resolve_allowed_data_path(report.stored_path)
     media_type = "application/pdf" if format == "pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     return FileResponse(

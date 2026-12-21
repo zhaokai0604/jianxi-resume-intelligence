@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.services.resume_comparison import comparison_rows
+
 _SECTION_LABELS = {
     "basic_info": "基本信息",
     "education": "教育经历",
@@ -88,33 +90,6 @@ def build_vocational_guidance(sections: dict[str, list[str]]) -> list[dict[str, 
             for title, found, present, missing in categories]
 
 
-def _experience_detail_prompt(line: str, section: str) -> str:
-    """为职业实践、技能与证书提供基于原句的核实方向。"""
-    if _CERTIFICATE_RE.search(line):
-        return "可核对证书全称、等级、发证机构和取得时间，并说明相关技能在实训中的应用。"
-    if section == "skills":
-        if re.search(r"Python|SQL|MySQL|Java|Git|Linux|Postman", line, re.I):
-            return "可结合实际课程实训、软件项目或岗位实习，写明使用该工具完成的数据处理、开发或测试任务及交付物。"
-        if re.search(r"PLC|电气|机电|制图|CAD|焊接|机器人", line, re.I):
-            return "可结合设备实训或企业实践，写明操作对象、工具设备、调试或检测任务；有记录时补充完成数量。"
-        return "可结合真实实训或项目，补充该技能用于哪项操作、使用什么工具、完成了什么任务。"
-    if section == "awards":
-        return "如与技能竞赛或实践项目有关，可补充项目名称、本人分工、获奖级别及实际成果。"
-    if section not in {"internship", "projects", "campus", "others"}:
-        return ""
-    if re.search(r"数据清洗|统计分析|数据处理|数据可视化", line):
-        return "可结合实训或项目说明数据来源、清洗方法和图表用途；有记录时补充处理条数或图表数量。"
-    if re.search(r"测试|检查|反馈问题", line):
-        return "可说明实践中的测试步骤、问题反馈与处理情况；有记录时补充测试用例数、覆盖模块数和问题数。"
-    if re.search(r"学习委员|学习管理", line):
-        return "可按实际记录补充服务的班级人数、组织学习活动次数或资料整理份数，并说明本人负责的工作。"
-    if re.search(r"技能竞赛|志愿服务", line):
-        return "可分别补充竞赛项目与本人分工、志愿服务时长或服务人次，数字须有记录支持。"
-    if re.search(r"项目|实训|实习|协助|参与|参加|负责|完成|担任", line):
-        return "可补充实习、实训或项目的具体任务、使用工具和交付物；有记录时写明任务量或耗时。"
-    return ""
-
-
 def _meaningful_change(original: str, proposed: str) -> bool:
     """忽略项目符号、空格和标点，避免把排版变化列为语句改写。"""
     def content(value: str) -> str:
@@ -145,6 +120,7 @@ def build_optimized_resume(
     rewrite_items: list[dict[str, Any]],
     *,
     target_position: str = "",
+    job_description: str = "",
     skill_hints: list[dict[str, Any]] | None = None,
     summary: str = "",
     mode: str = "offline_star",
@@ -154,6 +130,7 @@ def build_optimized_resume(
         for key, value in sections.items()
         if isinstance(value, list) and not str(key).startswith("_")
     }
+    diffs = comparison_rows(optimized, _SECTION_LABELS, target_position, job_description)
     replacements: dict[str, str] = {}
     for item in rewrite_items or []:
         if not isinstance(item, dict):
@@ -171,51 +148,18 @@ def build_optimized_resume(
         if not _ADVICE_TEXT.search(suggested):
             replacements[original] = suggested
 
-    diffs: list[dict[str, str]] = []
     for key, lines in list(optimized.items()):
         new_lines: list[str] = []
         for line in lines:
             normalized = re.sub(r"\s+", " ", line.strip())
             cleaned = _resume_sentence(normalized, key)
             if not cleaned:
-                if key == "summary" and _GENERIC_SUMMARY.search(normalized):
-                    diffs.append({
-                        "section": _SECTION_LABELS[key],
-                        "section_key": key,
-                        "original": normalized,
-                        "optimized": "删除空泛评价，优先在实习或项目经历中写清本人承担的任务与协作结果。",
-                        "change_type": "remove",
-                        "advice": "可用真实实习、实训或技能竞赛中的协作实例说明岗位能力。",
-                    })
                 continue
             polished = _polish_fact_sentence(cleaned, key)
             suggested = polished if _meaningful_change(normalized, polished) else replacements.get(normalized, polished)
             if not _meaningful_change(normalized, suggested):
                 suggested = polished
-            advice = _experience_detail_prompt(normalized, key)
-            if _meaningful_change(normalized, suggested):
-                new_lines.append(suggested)
-                diffs.append(
-                    {
-                        "section": _SECTION_LABELS.get(key, key),
-                        "section_key": key,
-                        "original": normalized,
-                        "optimized": suggested,
-                        "change_type": "rewrite",
-                        "advice": advice,
-                    }
-                )
-            else:
-                new_lines.append(polished)
-                if advice:
-                    diffs.append({
-                        "section": _SECTION_LABELS.get(key, key),
-                        "section_key": key,
-                        "original": normalized,
-                        "optimized": "原句可保留",
-                        "change_type": "detail",
-                        "advice": advice,
-                    })
+            new_lines.append(suggested)
         optimized[key] = new_lines
 
     ordered_keys = [
@@ -248,17 +192,19 @@ def build_optimized_resume(
         document_lines.extend(lines)
         document_lines.append("")
 
-    rewrite_count = sum(item["change_type"] != "detail" for item in diffs)
+    rewrite_count = sum(item["change_type"] in {"rewrite", "remove"} for item in diffs)
+    question_count = sum(item["change_type"] == "question" for item in diffs)
     return {
         "title": f"{target_position or '简历'}优化稿" if target_position else "简历优化稿",
         "target_position": target_position,
-        "summary": f"已整理简历正文，共 {rewrite_count} 处语句调整。改写及待核实的信息见文末对照表。",
+        "summary": f"{rewrite_count} 处可修改，{question_count} 处待核实。",
         "mode": mode,
         "sections": optimized,
         "document_text": "\n".join(document_lines).strip(),
         "diffs": diffs,
         "vocational_guidance": build_vocational_guidance(optimized),
         "change_count": rewrite_count,
+        "question_count": question_count,
     }
 
 
@@ -267,15 +213,29 @@ def attach_optimized_resume(
     sections: dict[str, list[str]],
     *,
     skill_hints: list[dict[str, Any]] | None = None,
+    target_position: str | None = None,
+    job_description: str = "",
 ) -> dict[str, Any]:
     preview = dict(rewrite_preview or {})
+    target = str(preview.get("target_position") or "") if target_position is None else target_position
+    if target_position is not None:
+        preview["target_position"] = target
     optimized = build_optimized_resume(
         sections,
         preview.get("items") or [],
-        target_position=str(preview.get("target_position") or ""),
+        target_position="" if target == "目标岗位" else target,
+        job_description=job_description,
         skill_hints=skill_hints,
         summary=str(preview.get("summary") or ""),
         mode=str(preview.get("mode") or "offline_star"),
     )
     preview["optimized_resume"] = optimized
     return preview
+
+
+def record_rewrite_preview(
+    sections: dict[str, Any], preview: dict[str, Any], target_position: str, job_description: str,
+) -> dict[str, Any]:
+    basis = sections.get("_evaluation_basis")
+    description = (basis.get("description") if isinstance(basis, dict) else "") or job_description
+    return attach_optimized_resume(preview, sections, target_position=target_position, job_description=description)

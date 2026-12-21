@@ -70,7 +70,7 @@ def test_vocational_resume_without_numbers_scores_on_evidence_and_exports_compar
     advice_doc = Document(rewrite_path)
     advice_text = "\n".join(p.text for p in advice_doc.paragraphs)
     assert "诊断报告与建议" in advice_text
-    assert "实习与实践量化建议" in advice_text
+    assert "实习与实践量化建议" not in advice_text
     assert "优化稿正文" not in advice_text
     assert "沟通能力很强" not in advice_text
     for path in (report_path, rewrite_path):

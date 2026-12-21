@@ -68,28 +68,8 @@ const analysisTrustLabel = computed(() => {
   if (q === 'high') return '可信度较高'
   return '按证据采信'
 })
-const rewriteItems = computed(() => platform.result?.rewrite_preview?.items || [])
 const optimizedResume = computed(() => platform.result?.rewrite_preview?.optimized_resume || null)
-const optimizedDiffs = computed(() => optimizedResume.value?.diffs || [])
-const hasOptimizedDraft = computed(
-  () => Boolean(optimizedResume.value?.document_text || optimizedDiffs.value.length || rewriteItems.value.length),
-)
-const draftCompareItems = computed(() => (optimizedResume.value ? optimizedDiffs.value : rewriteItems.value))
-
-function changeTypeLabel(value) {
-  const key = String(value || '').trim().toLowerCase()
-  const map = {
-    rewrite: '改写',
-    polish: '润色',
-    expand: '补充',
-    compress: '精简',
-    insert: '新增',
-    delete: '删减',
-    metric: '量化',
-    star: 'STAR 化',
-  }
-  return map[key] || value || ''
-}
+const draftCompareItems = computed(() => optimizedResume.value?.diffs || [])
 
 function escapeHtml(value) {
   return String(value || '')
@@ -217,7 +197,7 @@ const tabs = computed(() => {
       count:
         (r.structured_suggestions?.length || 0) +
         (r.diagnosis?.length || 0) +
-        (optimizedDiffs.value.length || rewriteItems.value.length),
+        draftCompareItems.value.length,
     },
     {
       id: 'match',
@@ -372,7 +352,7 @@ onBeforeUnmount(() => {
           <Download :size="16" />PDF
         </a>
         <a
-          v-if="hasOptimizedDraft"
+          v-if="optimizedResume"
           class="primary-action"
           :href="rewriteReportUrl(platform.result.record_id)"
           target="_blank"
@@ -633,21 +613,18 @@ onBeforeUnmount(() => {
 
       <ResumeTemplatePanel :recommendations="platform.result.template_recommendations" />
 
-      <section v-if="hasOptimizedDraft" class="panel rewrite-panel optimized-draft-panel">
+      <section v-if="optimizedResume" class="panel rewrite-panel optimized-draft-panel">
         <div class="panel-heading rewrite-panel-heading">
           <div>
             <h3><Wand2 :size="18" /> 诊断报告与建议</h3>
             <span class="panel-subtitle">
-              查看原句、修改建议及实习实践中可核实的量化补充方向。
+              {{ optimizedResume.target_position ? `目标岗位：${optimizedResume.target_position}` : '当前按简历原文给出通用建议。' }}
             </span>
             <div class="rewrite-meta-pills">
-              <span v-if="platform.result.rewrite_preview?.mode" class="subtle-pill">
-                {{ platform.rewriteModeLabel(platform.result.rewrite_preview.mode) }}
-              </span>
               <span v-if="optimizedResume?.change_count" class="subtle-pill">
                 {{ optimizedResume.change_count }} 处改动
               </span>
-              <span class="subtle-pill">{{ draftCompareItems.length }} 条对照</span>
+              <span v-if="optimizedResume.question_count" class="subtle-pill">{{ optimizedResume.question_count }} 处待确认</span>
             </div>
           </div>
           <div class="panel-actions">
@@ -670,29 +647,22 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div v-if="optimizedResume?.vocational_guidance?.length" class="vocational-guidance">
-          <h4>职业院校实践与技能建议</h4>
-          <ul class="numbered-list">
-            <li v-for="item in optimizedResume.vocational_guidance" :key="item.section">
-              <strong>{{ item.section }}：</strong>{{ item.advice }}
-            </li>
-          </ul>
-        </div>
         <div v-if="draftCompareItems.length" class="table-scroll">
           <h4>修改建议对照</h4>
           <table class="rewrite-comparison-table">
             <thead><tr><th>修改前的语句</th><th>修改后的建议</th></tr></thead>
             <tbody>
               <tr v-for="(item, index) in draftCompareItems" :key="index">
-                <td>{{ item.original || '原稿无对应语句' }}</td>
+                <td>{{ item.original }}</td>
                 <td>
-                  {{ item.optimized || item.suggested }}
-                  <div v-if="item.advice" class="muted">{{ item.advice }}</div>
+                  <template v-if="item.change_type === 'question'"><strong>待确认：</strong>{{ item.question }}</template>
+                  <template v-else>{{ item.optimized }}</template>
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
+        <p v-else class="table-empty">当前没有需要列出的逐句修改或核实项。</p>
       </section>
       <section v-else class="panel rewrite-empty-panel">
         <div class="panel-heading">
@@ -924,7 +894,7 @@ onBeforeUnmount(() => {
           <a v-if="pdfReportUrl" :href="pdfReportUrl" target="_blank">
             <Download :size="16" />下载 PDF 报告
           </a>
-          <a v-if="hasOptimizedDraft" :href="rewriteReportUrl(platform.result.record_id)" target="_blank" rel="noopener noreferrer">
+          <a v-if="optimizedResume" :href="rewriteReportUrl(platform.result.record_id)" target="_blank" rel="noopener noreferrer">
             <Download :size="16" />下载诊断报告与建议
           </a>
         </div>
