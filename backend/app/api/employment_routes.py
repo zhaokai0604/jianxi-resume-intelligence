@@ -28,7 +28,7 @@ from app.models.entities import AnalysisRecord
 from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, select_skill
 from app.services.employment_documents import DOCUMENT_COUNT, DOCUMENT_LIMIT, conversation_documents, read_attachment, render_word
 from app.services.employment_memory import memory_enabled, memory_payload, memory_scope, validate_memory
-from app.services.employment_model import MODEL_SKILL, model_agent_enabled
+from app.services.employment_model import MODEL_SKILL, is_waiting_answer, model_agent_enabled, user_answer
 from app.services.employment_office import ARTIFACTS, EXPORT_TOOLS, render_pptx, render_xlsx
 from app.services.platform_service import create_single_analysis_job
 from app.services.rate_limit import check_rate_limit
@@ -57,6 +57,7 @@ class TurnInput(BaseModel):
     position: str | None = Field(default=None, max_length=60)
     region: str | None = Field(default=None, max_length=30)
     skill: str | None = Field(default=None, max_length=64)
+    web_enabled: bool | None = None
     attachment: TurnAttachment | None = None
     attachments: list[TurnAttachment] = Field(default_factory=list, max_length=DOCUMENT_COUNT)
 
@@ -148,15 +149,19 @@ def turn_payload(row, now=None):
     names = [item["filename"] for item in conversation_documents(row.context)]
     if names:
         context.update(document_name=names[-1], document_names=names)
-    evidence = {key: value for key, value in row.evidence.items() if not key.startswith("memory_") and key != "reassessment"}
+    evidence = {key: value for key, value in row.evidence.items() if not key.startswith("memory_") and key not in {"reassessment", "activity"}}
     for name in EXPORT_TOOLS & evidence.keys():
         evidence[name] = {key: value for key, value in evidence[name].items() if key not in {"body", "sheets", "slides"}}
     skill = {key: row.skill_snapshot.get(key) for key in ("slug", "name", "version")}
+    answer = row.answer
     if skill["slug"] == MODEL_SKILL["slug"]:
         skill["name"] = MODEL_SKILL["name"]
+        answer = user_answer(answer or "")
+        if status == "complete" and not row.evidence.get("activity") and is_waiting_answer(answer):
+            status, answer = "interrupted", ""
     return {
         "id": row.id, "request_key": row.request_key, "text": row.user_text,
-        "answer": row.answer, "status": status, "context": context,
+        "answer": answer, "status": status, "context": context, "activity": row.evidence.get("activity"),
         "skill": skill,
         "evidence": evidence,
         "reassessment": row.evidence.get("reassessment"),
@@ -337,6 +342,8 @@ def create_turn(
     for key in ("record_id", "compare_record_id", "position", "region"):
         if key in payload.model_fields_set:
             context[key] = getattr(payload, key)
+    if payload.web_enabled is not None:
+        context["web_enabled"] = payload.web_enabled
     if previous and previous.context.get("record_id") != context.get("record_id"):
         context.pop("coaching_active", None)
         context.pop("coaching_facts", None)
@@ -441,8 +448,11 @@ def create_reassessment(
         )
         revision.job_profile_id = base_record.job_profile_id
         context = {"record_id": base_record.id, "reassessment_id": revision.id, "position": basis["position"]}
-        if previous and (documents := conversation_documents(previous.context)):
-            context["documents"] = documents
+        if previous:
+            if documents := conversation_documents(previous.context):
+                context["documents"] = documents
+            if "web_enabled" in previous.context:
+                context["web_enabled"] = previous.context["web_enabled"]
         text = f"上传修订版并复评：{payload.filename}"
         if previous is None and item.title == "新对话":
             item.title = text[:42]
@@ -478,11 +488,13 @@ def retry_turn(
     ).values(lock_version=EmploymentConversation.lock_version + 1, updated_at=utc_now())).rowcount
     if not locked:
         raise HTTPException(409, "会话刚刚更新，请重试")
+    eligible = EmploymentTurn.status == "complete" if row.status == "complete" else or_(
+        EmploymentTurn.status.in_(["failed", "interrupted"]),
+        and_(EmploymentTurn.status == "pending", EmploymentTurn.updated_at < utc_now() - LEASE))
     changed = db.execute(update(EmploymentTurn).where(
         EmploymentTurn.id == row.id, EmploymentTurn.attempt == row.attempt,
-        or_(EmploymentTurn.status.in_(["failed", "interrupted"]),
-            and_(EmploymentTurn.status == "pending", EmploymentTurn.updated_at < utc_now() - LEASE)),
-    ).values(attempt=EmploymentTurn.attempt + 1, status="pending", updated_at=utc_now())).rowcount
+        eligible,
+    ).values(attempt=EmploymentTurn.attempt + 1, status="pending", updated_at=utc_now(), answer="", evidence={})).rowcount
     if not changed:
         raise HTTPException(409, "消息刚刚更新，请重试")
     db.commit()

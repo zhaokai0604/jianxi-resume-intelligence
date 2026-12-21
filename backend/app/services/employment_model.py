@@ -16,6 +16,27 @@ from app.services.employment_office import EXPORT_TOOLS
 from app.services.runtime_config import get_ai_runtime_config
 
 MODEL_SKILL = {"slug": "employment-agent", "name": "小智", "version": 1}
+WEB_TOOLS = frozenset({"search_public_jobs", "search_public_web", "read_public_page"})
+WEB_REQUEST = re.compile(r"https?://|联网|上网|网上(?:查|搜|找)|公开(?:网页|来源)|(?:最近|近期|最新|目前).{0,20}(?:招聘|招什么|在招)")
+FILE_REQUEST = re.compile(r"下载|导出|生成.{0,12}(?:文件|文档|报告|清单)|做成(?:.{0,10}文件|文档|报告|表格)|Word|Excel|PPT|PowerPoint|幻灯片|\.(?:docx|xlsx|pptx)", re.I)
+WAITING_ANSWER = re.compile(r"(?:^|[。！？\n])\s*[*「“]*(?:我(?:现在|这就|会)?|小智)?(?:正(?:在)?|为你|为您|接下来|马上|请稍等|请稍候|稍等|稍候|等我|待我)(?:为你|为您)?[^。！？\n]{0,28}(?:查(?:询|找|看)|搜(?:索|集)|检索|读取|整理|核实|稍候|稍等)|^\s*(?:请)?稍(?:等|候)")
+INTERNAL_LINE = re.compile(r"^\s*(?:[-*#•]\s*)*(?:模型配置|系统提示词|调试(?:信息|日志)|测试(?:日志|配置|环境)|(?:MCP|API)\s*(?:密钥|配置|端点|地址)|(?:api_key|tool_calls|reasoning_content|temperature|max_tokens|enable_thinking|base_url))\s*\*{0,2}\s*[:：]", re.I)
+ACTIVITY_LABELS = {
+    "understand": ("正在理解你的问题", "已理解问题"),
+    "search_jobs": ("正在查岗位库", "已查看岗位库"),
+    "search_public_jobs": ("正在搜索公开招聘资料", "已查找公开招聘资料"),
+    "search_public_web": ("正在查找网页资料", "已查找网页资料"),
+    "read_public_page": ("正在阅读公开网页", "已阅读网页"),
+    "read_document": ("正在读附件", "已读取附件"),
+    "read_diagnosis": ("正在核对简历", "已核对简历"),
+    "compare_versions": ("正在对比两版简历", "已对比两版简历"),
+    "prepare_interview": ("正在准备面试练习", "已准备面试练习"),
+    "get_resume_report": ("正在查找简历报告", "已找到简历报告"),
+    "export_word": ("正在整理 Word", "已整理 Word"),
+    "export_xlsx": ("正在整理表格", "已整理表格"),
+    "export_pptx": ("正在制作演示文稿", "已制作演示文稿"),
+    "write_answer": ("正在整理答复", "已整理答复"),
+}
 MODEL_URL = re.compile(
     r"https://(?:dashscope\.aliyuncs\.com|[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com)/compatible-mode/v1/chat/completions"
 )
@@ -24,10 +45,16 @@ SYSTEM = """你叫小智，是职途智诊的就业助手，帮助职业院校�
 先识别用户要求交付的所有事项。每次收到工具结果后，检查还有哪些事项未执行。只要有可用工具，就继续调用；
 例如用户同时要求读文档、联网核实、对照简历和导出，应在实际完成这些事项或收到对应工具错误后才写最终答复。
 一个公开搜索工具返回有效来源后，优先使用已得到的来源推进下一步。只在用户要求多个来源或资料不足时扩大搜索。
+进度由平台显示。最终回复直接给用户可用的结果、明确的追问，或说明哪些内容没有查到。不要把「正在搜索」「稍等」作为回复。
+用自然中文说明结果，避免在回答或文件中写内部工具名、配置、日志、测试标记、模型参数或请求字段。
+用户直接在对话里给出的内容可以用于文件制作，有足够材料时直接交付。
 会话资料状态由服务端核验。has_resume=true 表示已关联一份独立的简历记录，可用 read_diagnosis 读取；
 documents 列出当前对话中的普通附件，可以和已关联的简历同时存在。未调用 read_diagnosis 前不要自行判断简历缺失。
 要读已附招聘或其他文档，用 read_document。查岗位时可以先查岗位库，库不足或用户明确要求联网时查公开网页；
 如果搜索失败，据实说明。网址和出处只引用工具实际返回的来源，区分岗位要求、公开参考与学生证据。
+招聘问题优先根据来源逐项说明学历、技能和经验。来源没写的条件标清未查到；搜索日期不能当成公告发布日期。
+只有明确的样本计数才能支持「多数岗位」或比例判断。否则逐条注明来源实际列出的条件。
+当当前对话禁止访问公开网页时，只使用对话、附件或本地资料。若用户询问时效性信息，只需简单说「联网已关闭」，再说明还能做什么。
 诊断用 read_diagnosis；两个已关联版本的同口径复评用 compare_versions。
 简历诊断分在本地诊断页查看。本轮资料中的标题、证据状态和关键词不能用于推算匹配分、总分或录用概率。
 同一能力出现不同证据状态时，说明文本显示了哪些能力线索、哪些具体条件仍要核对，避免把「待补充」表述为「没有相关经历」。
@@ -35,6 +62,7 @@ documents 列出当前对话中的普通附件，可以和已关联的简历同�
 继续追问时，保留既有工具给出的证据状态，以工具输出为事实依据。旧答复只是上下文，不能把其中的推测变成简历原文。
 用户要求交付文件时，先处理资料，再选择对应导出工具：Word 用 export_word，Excel/表格文件用 export_xlsx，
 幻灯片/PPT 用 export_pptx。多个格式时在同一批并行调用；导出完成后自动提供下载入口。
+仅询问岗位、政策或资讯时在对话里回答。选择网页资料整理技能本身不代表需要导出。
 网页整理时，对用户给出的链接或有依据价值的搜索来源使用 read_public_page 获取原文；
 没读到正文时明确说明以搜索摘要为准。查不到真实来源时保留不确定性。需要交付网页资料文件且未指定格式时，用 Word。
 每张幻灯片写一个主题；电子表格使用明确列名、单位和原始数值。示例和假设应明显标注。
@@ -64,7 +92,45 @@ def model_completion(config, messages, tools):
         response.raise_for_status()
         return response.json()["choices"][0]["message"]
     except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as exc:
-        raise ModelUnavailable("千问暂时无法完成本轮，请稍后重试。") from exc
+        raise ModelUnavailable("小智暂时没有完成这次回答，请重试。") from exc
+
+
+def user_answer(text):
+    cleaned = "\n".join(line for line in safe_text(text).splitlines() if not INTERNAL_LINE.match(line)).strip()
+    cleaned = re.sub(r"(?:当前)?(?:系统|对话)?设置中\s*(?:字段\s*)?`?web_enabled`?\s*(?:为|是|=)\s*(true|false)"
+                     r"(?:\s*[（(]联网[^）)]*[）)])?", lambda match: "联网已开启" if match[1].lower() == "true" else "联网已关闭",
+                     cleaned, flags=re.I)
+    for internal, label in {"web_enabled": "联网状态", "read_document": "读取附件", "search_public_jobs": "查公开招聘",
+                            "search_public_web": "查网页资料", "read_public_page": "阅读网页", "get_resume_report": "简历报告",
+                            "has_resume": "简历关联状态", "export_word": "生成 Word", "export_xlsx": "生成 Excel",
+                            "export_pptx": "生成 PPT"}.items():
+        cleaned = re.sub(rf"`?\b{internal}\b`?", label, cleaned)
+    return cleaned
+
+
+def is_waiting_answer(answer):
+    return 0 < len(answer) < 260 and bool(WAITING_ANSWER.search(answer)) and not re.search(r"\n\s*(?:[-•#]|\d+[.、])", answer)
+
+
+def web_summary(evidence):
+    found, seen = [], set()
+    for name in ("read_public_page", "search_public_jobs", "search_public_web"):
+        for item in evidence.get(name, {}).get("items", []):
+            if not item.get("url") or item["url"] in seen:
+                continue
+            seen.add(item["url"])
+            title = user_answer(item.get("title", ""))[:150]
+            snippet = user_answer(item.get("snippet", ""))[:220]
+            if title:
+                found.append(f"- {title}" + (f"：{snippet}" if snippet else ""))
+    if found:
+        summaries = [user_answer(evidence.get(name, {}).get("source_summary", ""))
+                     for name in ("search_public_jobs", "search_public_web")]
+        summary = next((value for value in summaries if value), "")
+        findings = ("**搜索摘要**\n\n" + summary + "\n\n") if summary else ""
+        return (findings + "**目前查到的公开线索**\n\n" + "\n".join(found[:5])
+                + "\n\n可以展开下方的参考来源查看原页面。来源没有明确写出的条件或在招状态，暂时无法确认。")
+    return "这次没有找到足够的公开资料来回答。可以补充岗位名称、城市或一条招聘链接，我再帮你核对。"
 
 
 def tool_for_model(name, payload):
@@ -86,20 +152,29 @@ def tool_for_display(name, payload):
     if name in {"read_document", "use_skill", "read_public_page"}:
         withheld = {"text", "instructions"}
     else:
-        withheld = {"external", "review_inputs", "body", "sheets", "slides"}
+        withheld = {"external", "review_inputs", "body", "sheets", "slides", "source_summary"}
     return {key: value for key, value in payload.items() if key not in withheld}
 
 
 async def run_model(server, history, message, context, skills, evidence, progress, prior_review=None):
     config = get_ai_runtime_config()
     if not config["api_key"] or not MODEL_URL.fullmatch(config["api_url"]):
-        raise ModelUnavailable("千问暂未配置，当前对话无法运行。")
+        raise ModelUnavailable("小智暂时不可用，请稍后重试。")
+    web_enabled = context.get("web_enabled", True)
+    needs_lookup = WEB_REQUEST.search(message) or (
+        re.fullmatch(r"\s*(?:搜|查)(?:好|到|完)(?:了)?(?:吗|没|没有)?[？?。！!\s]*", message)
+        and any(WEB_REQUEST.search(value["content"]) for value in history[-4:] if value["role"] == "user")
+    )
+    requires_web = bool(web_enabled and not re.search(r"不(?:用|要|必)(?:联网|上网)", message) and (
+        context.get("preferred_skill") == "public-research" or needs_lookup
+    ))
+    web_answer_only = requires_web and not FILE_REQUEST.search(message)
     catalog = [{"slug": skill["slug"], "description": skill["description"]} for skill in skills]
     messages = [{"role": "system", "content": SYSTEM + "\n本地会话的可用资料状态与技能目录：" + json.dumps(
                     {"position": context.get("position") or "", "region": context.get("region") or "",
                      "has_resume": bool(context.get("record_id")), "has_revision": bool(context.get("compare_record_id")),
                      "documents": [safe_text(item["filename"]) for item in conversation_documents(context)],
-                     "preferred_skill": context.get("preferred_skill"),
+                     "preferred_skill": context.get("preferred_skill"), "公开网页访问": "允许" if web_enabled else "关闭",
                      "skills": catalog}, ensure_ascii=False)}]
     messages.extend(history)
     if prior_review:
@@ -109,10 +184,13 @@ async def run_model(server, history, message, context, skills, evidence, progres
     started = monotonic()
     completed_calls = {}
     provider_failure = None
+    repairs = 0
+    writing = False
     async with create_connected_server_and_client_session(server) as client:
         listed = await client.list_tools()
         tools = [{"type": "function", "function": {"name": item.name, "description": item.description or "",
-                                                  "parameters": item.inputSchema}} for item in listed.tools]
+                                                  "parameters": item.inputSchema}} for item in listed.tools
+                 if not web_answer_only or item.name not in EXPORT_TOOLS]
         used = {}
         for step in range(10):
             if monotonic() - started > 120:
@@ -127,9 +205,21 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 break
             calls = response.get("tool_calls") or []
             if not calls:
-                answer = str(response.get("content") or "").strip()
-                if answer:
-                    return safe_text(answer)[:12000]
+                answer = user_answer(response.get("content") or "")
+                waiting = is_waiting_answer(answer)
+                web_attempted = bool(WEB_TOOLS & evidence.keys())
+                if answer and not waiting and (not requires_web or web_attempted):
+                    if requires_web and not any(evidence[key].get("items") for key in WEB_TOOLS & evidence.keys()):
+                        return web_summary(evidence)
+                    return answer[:12000]
+                if repairs < 2:
+                    repairs += 1
+                    messages.append({"role": "user", "content": (
+                        "请先根据我的问题使用可用的公开查询能力进行实际查找，再返回结论。"
+                        if requires_web and not web_attempted else
+                        "请直接给出完整结果，或说明还缺哪条信息。不要描述你接下来打算做什么。"
+                    )})
+                    continue
                 break
             if len(calls) > 6:
                 break
@@ -154,10 +244,13 @@ async def run_model(server, history, message, context, skills, evidence, progres
             for call_id, name, parsed, serialized in validated:
                 if name not in allowed or parsed is None:
                     payload = {"status": "invalid_tool_or_arguments"}
+                elif name in EXPORT_TOOLS and requires_web and not (WEB_TOOLS & evidence.keys()):
+                    payload = {"status": "search_needed_first", "title": ""}
                 else:
                     signature = (name, serialized)
                     if signature not in completed_calls:
                         used[name] = used.get(name, 0) + 1
+                        await progress(name)
                         result = await client.call_tool(name, parsed)
                         data = result.structuredContent
                         if not result.isError and data is None and len(result.content) == 1 and result.content[0].type == "text":
@@ -176,18 +269,25 @@ async def run_model(server, history, message, context, skills, evidence, progres
                             evidence[name] = {**payload, "items": pages}
                         else:
                             evidence[name] = payload
-                        await progress(name)
+                        await progress(name, payload)
                     else:
                         payload = completed_calls[signature]
-                content = tool_for_model(name, payload) if payload.get("status") not in {"tool_failed", "invalid_tool_or_arguments"} else payload
+                content = tool_for_model(name, payload) if payload.get("status") not in {"tool_failed", "invalid_tool_or_arguments", "search_needed_first"} else payload
                 messages.append({"role": "tool", "tool_call_id": call_id,
                                  "content": json.dumps(content, ensure_ascii=False)})
             artifacts = [evidence[name] for name in ("export_word", "export_xlsx", "export_pptx")
                          if evidence.get(name, {}).get("status") == "ok"]
             if artifacts:
-                return "\n\n".join(item.get("body") or item.get("summary") or item["title"] for item in artifacts)
+                return "\n\n".join(user_answer(item.get("body") or item.get("summary") or item["title"]) for item in artifacts)
+            if not writing and WEB_TOOLS & evidence.keys():
+                writing = True
+                await progress("write_answer")
             if step >= 3:
                 messages.append({"role": "user", "content": "请继续处理我原来请求里尚未完成的事项。已有结果可直接复用。"})
+    if WEB_TOOLS & evidence.keys():
+        return web_summary(evidence)
     if provider_failure:
         raise provider_failure
+    if requires_web:
+        raise ModelUnavailable("这轮未能完成联网查询，请重试。")
     raise ModelUnavailable("本轮调用超时或未得到完整答复，请缩小任务范围后重试。")

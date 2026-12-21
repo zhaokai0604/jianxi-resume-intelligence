@@ -23,7 +23,7 @@ from app.services.ai_http import get_ai_session
 from app.services.employment_coaching import coaching_reply, update_coaching_facts
 from app.services.employment_documents import conversation_documents, safe_text
 from app.services.employment_memory import memory_enabled, memory_proposal, recall_memory
-from app.services.employment_model import MODEL_SKILL, ModelUnavailable, run_model, tool_for_display, tool_for_model
+from app.services.employment_model import ACTIVITY_LABELS, MODEL_SKILL, WEB_TOOLS, ModelUnavailable, is_waiting_answer, run_model, tool_for_display, tool_for_model, user_answer
 from app.services.employment_office import EXPORT_TOOLS, SlideData, WorksheetData, office_text, prepare_sheets, prepare_slides
 from app.services.employment_standards import review_resume
 from app.services.employment_web import fetch_public_page
@@ -199,17 +199,20 @@ def search_with_qwen(position, region, *, general=False):
     host = urlsplit(config["api_url"]).netloc
     url = f"https://{host}/api/v1/services/aigc/text-generation/generation"
     headers = {"Authorization": f"Bearer {config['api_key']}", "X-DashScope-SSE": "enable"}
-    query = f"查询以下主题的公开资料，优先政府或机构官网：{position}。" if general else (
+    query = f"查询以下主题的公开资料，优先政府或机构官网：{position}。只总结来源里能看到的事实。" if general else (
         f"查询公开招聘或职业标准。岗位：{position}。地区：{region or '不限'}。"
+        "依据搜索到的页面，分别简要列出已披露的学历、技能和经验要求；页面未披露则写未查明，并区分一般岗位资料和在招岗位。"
+        "不要把检索片段推断为所有或多数岗位的要求。"
     )
     payload = {
         "model": config["model"],
         "input": {"messages": [{"role": "user", "content": query}]},
         "parameters": {"result_format": "message", "incremental_output": True, "enable_search": True,
-                       "max_tokens": 240, "search_options": {"forced_search": True, "enable_source": True,
+                       "max_tokens": 380, "search_options": {"forced_search": True, "enable_source": True,
                            "enable_citation": True, "prepend_search_result": True, "search_strategy": "turbo"}},
     }
     rows = []
+    synthesis = ""
     started_at = monotonic()
     try:
         with get_ai_session().post(url, headers=headers, json=payload, stream=True, timeout=(5, 15)) as response:
@@ -220,25 +223,36 @@ def search_with_qwen(position, region, *, general=False):
                 if not line.startswith(b"data:"):
                     continue
                 frame = json.loads(line[5:])
-                rows = (frame.get("output", {}).get("search_info") or {}).get("search_results") or []
-                if not general:
-                    rows = [row for row in rows if useful_search_title(str(row.get("title") or ""), position)]
-                if rows:
+                output = frame.get("output") or {}
+                matches = (output.get("search_info") or {}).get("search_results") or []
+                if matches:
+                    rows = matches if general else [row for row in matches
+                                                    if useful_search_title(str(row.get("title") or ""), position)]
+                choices = output.get("choices") or []
+                if choices:
+                    delta = (choices[0].get("message") or {}).get("content")
+                    if isinstance(delta, str):
+                        synthesis = (synthesis + delta)[:1300]
+                if rows and (len(synthesis) >= 1000 or choices and choices[0].get("finish_reason") in {"stop", "length"}):
                     break
     except (requests.RequestException, ValueError, AttributeError, TypeError):
-        return {"status": "unavailable", "items": []}
+        if not rows:
+            return {"status": "unavailable", "items": []}
     items = []
     for row in rows:
         url = clean_url(row.get("url") or row.get("link") or "")
         title = str(row.get("title") or "").strip()
         if url and title and not any(item["url"] == url for item in items):
-            items.append({"title": title[:150], "url": url, "snippet": str(row.get("snippet") or "")[:320],
+            items.append({"title": title[:150], "url": url,
+                          "snippet": str(row.get("snippet") or row.get("description") or row.get("summary") or "")[:320],
                           "type": public_source_type(title), "checked_at": utc_now().date().isoformat()})
-    return {"status": "ok" if items else "empty", "items": items[:5]}
+    return {"status": "ok" if items else "empty", "items": items[:5],
+            "source_summary": user_answer(synthesis) if items and not is_waiting_answer(synthesis) else ""}
 
 
 def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=()):
     server = FastMCP("职途智诊")
+    allowed = set(allowed) - (WEB_TOOLS if not context.get("web_enabled", True) else set())
 
     @server.tool()
     def search_jobs(position: str, region: str = "") -> dict:
@@ -407,7 +421,7 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
     def export_word(title: str, body: str) -> dict:
         """Create a downloadable Word attachment with complete text. Use Markdown headings and simple bullets."""
         title = office_text(title, 80)
-        body = office_text(body, 10000)
+        body = office_text(user_answer(body), 10000)
         if not title or not body:
             return {"status": "missing_content", "title": title}
         return {"status": "ok", "title": title, "body": body, "sources": list(sourced_urls(evidence).values())[:12]}
@@ -451,10 +465,11 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
 
 
 async def gather_evidence(user_id, org_id, context, skill):
-    server = make_mcp_server(user_id, org_id, context, skill["tools"])
+    tools = [tool for tool in skill["tools"] if context.get("web_enabled", True) or tool not in WEB_TOOLS]
+    server = make_mcp_server(user_id, org_id, context, tools)
     evidence = {}
     async with create_connected_server_and_client_session(server) as client:
-        for tool in skill["tools"]:
+        for tool in tools:
             if tool == "search_public_jobs" and evidence.get("search_jobs", {}).get("status") == "ok":
                 continue
             if tool == "compare_versions" and not context.get("compare_record_id"):
@@ -626,7 +641,7 @@ def finish_reassessment(turn_id, attempt, context, user_id, org_id):
         answer += f"\n\n下降最多的是{strongest_drop['name']}，对总分影响 {strongest_drop['contribution']:.2f} 分。"
     persist_turn(turn_id, attempt, {
         "status": "complete", "answer": answer, "evidence": {"reassessment": report},
-        "context": {**{key: context[key] for key in ("document", "documents") if key in context},
+        "context": {**{key: context[key] for key in ("document", "documents", "web_enabled") if key in context},
                     "record_id": report["after_id"], "compare_record_id": report["before_id"], "position": report["position"]},
     })
 
@@ -653,7 +668,8 @@ async def run_turn(turn_id, attempt):
                 EmploymentTurn.status == "complete", EmploymentTurn.skill_snapshot["slug"].as_string() == MODEL_SKILL["slug"],
             ).order_by(EmploymentTurn.id.desc()).limit(6)).all()
             history = [{"role": role, "content": safe_text(value)[:2500]} for old in reversed(earlier)
-                       for role, value in (("user", old.user_text), ("assistant", old.answer)) if value]
+                       for role, value in (("user", old.user_text), ("assistant", old.answer))
+                       if value and (role != "assistant" or not is_waiting_answer(value))]
             prior = next((old.evidence["read_diagnosis"] for old in earlier
                           if old.context.get("record_id") == context.get("record_id")
                           and (old.evidence.get("read_diagnosis") or {}).get("status") == "ok"), None)
@@ -679,11 +695,44 @@ async def run_turn(turn_id, attempt):
         return
     if skill["slug"] == MODEL_SKILL["slug"]:
         evidence = {}
+        started = monotonic()
+        activity = []
 
-        def visible():
-            return {key: tool_for_display(key, value) for key, value in evidence.items()}
+        def activity_step(name, payload, *, finish=False):
+            label = ACTIVITY_LABELS.get(name)
+            if not label:
+                return
+            for step in activity:
+                if step["status"] == "running":
+                    step["status"] = "done"
+                    step["label"] = ACTIVITY_LABELS[step["key"]][1]
+            if finish:
+                return
+            if payload is None:
+                activity.append({"key": name, "status": "running", "label": label[0]})
+            else:
+                step = next((entry for entry in reversed(activity) if entry["key"] == name), None)
+                if step:
+                    successful = payload.get("status") == "ok"
+                    step["status"] = "done" if successful else "limited"
+                    step["label"] = label[1] if successful else (
+                        "没有读到网页正文" if name == "read_public_page" else
+                        "没有找到足够的公开资料" if name in WEB_TOOLS else
+                        "这一步没有拿到完整结果"
+                    )
 
-        async def progress(name):
+        def visible(*, finished=False):
+            steps = [{"label": "这一步未完成" if finished and step["status"] == "running" else step["label"],
+                      "status": "limited" if finished and step["status"] == "running" else step["status"]}
+                     for step in activity]
+            return {**{key: tool_for_display(key, value) for key, value in evidence.items()},
+                    "activity": {"steps": steps,
+                                 "seconds": round(monotonic() - started) if finished else None}}
+
+        async def progress(name, payload=None):
+            if name not in ACTIVITY_LABELS:
+                return
+            activity_step(name, payload)
             if not await anyio.to_thread.run_sync(persist_turn, turn_id, attempt, {"evidence": visible()}):
                 raise InterruptedError
 
@@ -694,16 +743,18 @@ async def run_turn(turn_id, attempt):
                 effective[kind] = memories[kind]["content"]
         server = make_mcp_server(user_id, org_id, effective, TOOL_NAMES, evidence=evidence, skills=skills)
         try:
+            await progress("understand")
             answer = await run_model(server, history, message, effective, skills, evidence, progress, prior_review)
+            activity_step("write_answer", None, finish=True)
             values = {"answer": answer, "status": "complete", "evidence": {
-                **visible(), **{name: evidence[name] for name in EXPORT_TOOLS if name in evidence}}}
+                **visible(finished=True), **{name: evidence[name] for name in EXPORT_TOOLS if name in evidence}}}
         except InterruptedError:
             return
         except ModelUnavailable as exc:
-            values = {"answer": str(exc), "status": "failed", "evidence": visible()}
+            values = {"answer": str(exc), "status": "failed", "evidence": visible(finished=True)}
         except Exception:
             logger.exception("就业模型工具调用失败，消息编号 %s", turn_id)
-            values = {"answer": "本轮工具执行失败，请重试。", "status": "failed", "evidence": visible()}
+            values = {"answer": "这次没有完成，请重试。", "status": "failed", "evidence": visible(finished=True)}
         await anyio.to_thread.run_sync(persist_turn, turn_id, attempt, values)
         return
     original_position = public_label(context.get("position"))

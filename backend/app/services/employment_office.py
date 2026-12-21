@@ -12,6 +12,8 @@ from openpyxl.utils import get_column_letter
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.text import MSO_ANCHOR
+from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 from pydantic import BaseModel, Field
 
@@ -104,7 +106,14 @@ def render_xlsx(sheets, sources):
                        "rows": [[item["title"], item["url"]] for item in sources]})
     for table in tables:
         name = re.sub(r"[\\/*?:\[\]]", " ", table["name"]).strip(" '") or "工作表"
-        sheet = book.create_sheet(name[:31])
+        candidate, number = name[:31], 2
+        while candidate.casefold() in {title.casefold() for title in book.sheetnames}:
+            suffix = f" {number}"
+            candidate = f"{name[:31 - len(suffix)]}{suffix}"
+            number += 1
+        sheet = book.create_sheet(candidate)
+        sheet.sheet_view.showGridLines = False
+        sheet.sheet_view.zoomScale = 95
         widths = [10] * len(table["columns"])
         for row_no, row in enumerate([table["columns"], *table["rows"]], 1):
             for number, value in enumerate(row, 1):
@@ -112,18 +121,22 @@ def render_xlsx(sheets, sources):
                 if isinstance(value, str):
                     cell.data_type = "s"
                 cell.alignment = Alignment(vertical="center", wrap_text=True)
-                cell.fill = PatternFill("solid", fgColor="244A73" if row_no == 1 else ("EDF4FC" if row_no % 2 == 0 else "FFFFFF"))
+                cell.fill = PatternFill("solid", fgColor="174B56" if row_no == 1 else ("EEF6F5" if row_no % 2 == 0 else "FFFFFF"))
                 if row_no == 1:
                     cell.font = Font(name="Microsoft YaHei", bold=True, color="FFFFFF")
                 else:
                     cell.font = Font(name="Microsoft YaHei", color="172B42")
-                text = str(value or "")
+                text = "" if value is None else str(value)
                 widths[number - 1] = max(widths[number - 1], min(46, sum(2 if ord(ch) > 127 else 1 for ch in text) + 4))
-            sheet.row_dimensions[row_no].height = 26 if row_no == 1 else 30
+            sheet.row_dimensions[row_no].height = 28 if row_no == 1 else min(88, max(
+                25, 15 * max((math.ceil(len(str(value)) / 32) for value in row if value is not None), default=1)
+            ))
         for number, width in enumerate(widths, 1):
             sheet.column_dimensions[get_column_letter(number)].width = width
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
+        sheet.print_title_rows = "1:1"
+        sheet.page_setup.orientation = "landscape"
     buffer = BytesIO()
     book.save(buffer)
     return buffer.getvalue()
@@ -134,6 +147,9 @@ def slide_text(slide, left, top, width, height, text, size, color, *, bold=False
     box.text_frame.word_wrap = True
     box.text_frame.margin_left = 0
     box.text_frame.margin_right = 0
+    box.text_frame.margin_top = 0
+    box.text_frame.margin_bottom = 0
+    box.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
     run = box.text_frame.paragraphs[0].add_run()
     run.text = text
     run.font.name = "Microsoft YaHei"
@@ -143,6 +159,28 @@ def slide_text(slide, left, top, width, height, text, size, color, *, bold=False
     return run
 
 
+def slide_panel(slide, x, y, w, h, color, shape=MSO_SHAPE.RECTANGLE):
+    panel = slide.shapes.add_shape(shape, Inches(x), Inches(y), Inches(w), Inches(h))
+    style = panel._element.find(qn("p:style"))
+    if style is not None:
+        panel._element.remove(style)
+    panel.fill.solid()
+    panel.fill.fore_color.rgb = RGBColor.from_string(color)
+    panel.line.fill.background()
+    if shape == MSO_SHAPE.ROUNDED_RECTANGLE:
+        panel.adjustments[0] = 0.12
+    return panel
+
+
+def slide_positions(count):
+    if count == 1:
+        return [(0.84, 2.07, 11.66, 3.82)]
+    groups = [1, 2, 2] if count == 5 else [2, 2] if count == 4 else [1, 2] if count == 3 else [2]
+    height = (4.35 - 0.16 * (len(groups) - 1)) / len(groups)
+    return [(0.84 + column * 5.93, 2.12 + row * (height + 0.16), 11.66 if columns == 1 else 5.73, height)
+            for row, columns in enumerate(groups) for column in range(columns)]
+
+
 def render_pptx(title, slides, sources):
     deck = Presentation()
     deck.slide_width = Inches(13.333)
@@ -150,24 +188,39 @@ def render_pptx(title, slides, sources):
     blank = deck.slide_layouts[6]
     cover = deck.slides.add_slide(blank)
     cover.background.fill.solid()
-    cover.background.fill.fore_color.rgb = RGBColor.from_string("142B47")
-    slide_text(cover, 0.9, 2.25, 11.5, 2.6, title, 36, "FFFFFF", bold=True)
-    slide_text(cover, 0.9, 6.58, 9.0, 0.4, "职途智诊", 15, "BAD7FF")
+    cover.background.fill.fore_color.rgb = RGBColor.from_string("102F40")
+    slide_panel(cover, 9.4, 0, 3.94, 7.5, "174B56")
+    slide_panel(cover, 10.14, 1.1, 2.34, 2.34, "246B6D", MSO_SHAPE.OVAL)
+    slide_panel(cover, 10.84, 3.81, 1.27, 1.27, "B9DFD4", MSO_SHAPE.OVAL)
+    slide_panel(cover, 0.9, 1.94, 0.72, 0.08, "87CDBA")
+    slide_text(cover, 0.9, 0.84, 7.9, 0.38, "职途智诊  /  小智", 14, "A5CFC8")
+    slide_text(cover, 0.9, 2.24, 8.1, 3.25, title, 39 if len(title) <= 38 else 30, "FFFFFF", bold=True)
     for index, data in enumerate(slides, 1):
         slide = deck.slides.add_slide(blank)
-        bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.14))
-        bar.fill.solid()
-        bar.fill.fore_color.rgb = RGBColor.from_string("2469AD")
-        bar.line.fill.background()
-        slide_text(slide, 0.8, 0.65, 11.7, 1.0, data["title"], 28, "172B42", bold=True)
-        for item, point in enumerate(data["points"]):
-            slide_text(slide, 0.95, 1.88 + item * 0.9, 11.35, 0.85, "•  " + point, 18, "294663")
-        slide_text(slide, 11.85, 6.88, 0.7, 0.3, str(index + 1), 12, "52677C")
+        slide.background.fill.solid()
+        slide.background.fill.fore_color.rgb = RGBColor.from_string("F3F7F7")
+        slide_panel(slide, 0.84, 0.64, 0.54, 0.075, "2F877E")
+        slide_text(slide, 0.84, 0.87, 11.62, 0.91, data["title"], 30 if len(data["title"]) <= 28 else 24, "103449", bold=True)
+        for card, (point, (x, y, w, h)) in enumerate(zip(data["points"], slide_positions(len(data["points"])))):
+            slide_panel(slide, x, y, w, h, "E3F0EC" if card == 0 else "FFFFFF", MSO_SHAPE.ROUNDED_RECTANGLE)
+            split = re.split(r"[:：]", point.replace("**", ""), maxsplit=1)
+            inner_width = w - 0.52
+            if len(split) == 2 and 1 <= len(split[0]) <= 13 and split[1].strip():
+                slide_text(slide, x + 0.26, y + 0.12, inner_width, 0.28, split[0], 15, "17635E", bold=True)
+                slide_text(slide, x + 0.26, y + 0.46, inner_width, h - 0.56, split[1].strip(),
+                           16 if len(split[1]) > 58 or h < 1.5 else 18, "253C4A")
+            else:
+                slide_text(slide, x + 0.26, y + 0.12, inner_width, h - 0.24, point,
+                           16 if len(point) > 58 or h < 1.5 else 20, "253C4A")
+        slide_text(slide, 0.84, 6.85, 9, 0.3, "职途智诊", 11, "526E77")
+        slide_text(slide, 11.85, 6.85, 0.65, 0.3, str(index + 1), 12, "526E77")
     for start in range(0, len(sources), 7):
         slide = deck.slides.add_slide(blank)
-        slide_text(slide, 0.8, 0.65, 11.7, 1, "参考来源", 28, "172B42", bold=True)
+        slide_panel(slide, 0.84, 0.64, 0.54, 0.075, "2F877E")
+        slide_text(slide, 0.84, 0.87, 11.6, 0.79, "参考来源", 28, "103449", bold=True)
         for index, item in enumerate(sources[start:start + 7]):
-            run = slide_text(slide, 0.9, 1.8 + index * 0.66, 11.4, 0.64, item["title"][:90], 15, "245C9F")
+            slide_panel(slide, 0.84, 1.84 + index * 0.62, 11.66, 0.53, "E9F4F1", MSO_SHAPE.ROUNDED_RECTANGLE)
+            run = slide_text(slide, 1.04, 1.86 + index * 0.62, 11.2, 0.47, item["title"][:90], 14, "185852")
             run.hyperlink.address = item["url"]
     buffer = BytesIO()
     deck.save(buffer)

@@ -9,6 +9,10 @@ from zipfile import BadZipFile, ZipFile
 
 import pdfplumber
 from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Inches, Pt, RGBColor
 
 from app.services.report import _new_docx
 
@@ -74,20 +78,76 @@ def read_attachment(filename, encoded):
 
 
 def render_word(title, body, sources=()):
-    doc = _new_docx("职途智诊 · 就业助手")
+    doc = _new_docx(title)
+    section = doc.sections[0]
+    section.left_margin = section.right_margin = Inches(0.85)
+    for name, size, color in (("Normal", 11, "253C4A"), ("Title", 27, "103449"),
+                              ("Heading 1", 16, "15535B"), ("Heading 2", 13, "224B60"),
+                              ("List Bullet", 11, "253C4A"), ("List Number", 11, "253C4A")):
+        style = doc.styles[name]
+        style.font.name = "Microsoft YaHei"
+        style.font.size = Pt(size)
+        style.font.color.rgb = RGBColor.from_string(color)
+        style.element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "Microsoft YaHei")
+        style.paragraph_format.space_after = Pt(7)
+        style.paragraph_format.line_spacing = 1.33
+    header = section.header.paragraphs[0].add_run("职途智诊  /  小智")
+    header.font.size = Pt(9)
+    header.font.color.rgb = RGBColor.from_string("4C6A77")
     doc.add_heading(title, level=0)
-    for line in body.splitlines():
-        line = line.strip()
-        if line.startswith(("-", "•")):
-            doc.add_paragraph(line.lstrip("-• "), style="List Bullet")
-        elif line.startswith("#"):
-            doc.add_heading(line.lstrip("# "), level=1)
-        elif line:
-            doc.add_paragraph(line)
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        heading = re.match(r"^(#{1,6})\s+(.+)", line)
+        if index == 0 and heading and heading[2].strip("* ") == title:
+            index += 1
+            continue
+        if line.startswith("|") and index + 1 < len(lines) and re.fullmatch(r"[|:\- ]+", lines[index + 1]):
+            rows = [line.strip("|").split("|")]
+            index += 2
+            while index < len(lines) and lines[index].startswith("|"):
+                rows.append(lines[index].strip("|").split("|"))
+                index += 1
+            columns = min(len(rows[0]), 8)
+            table = doc.add_table(rows=0, cols=columns)
+            table.style = "Light Shading Accent 1"
+            for number, row in enumerate(rows):
+                record = table.add_row()
+                if number == 0:
+                    record._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+                for cell, content in zip(record.cells, row):
+                    word_inline(cell.paragraphs[0], content.strip())
+            continue
+        bullet = re.match(r"^[-•*]\s+(.+)", line)
+        numbered = re.match(r"^\d+[.、)]\s*(.+)", line)
+        if heading:
+            word_inline(doc.add_heading(level=min(2, len(heading[1]))), heading[2])
+        elif bullet or numbered:
+            word_inline(doc.add_paragraph(style="List Bullet" if bullet else "List Number"), (bullet or numbered)[1])
+        else:
+            word_inline(doc.add_paragraph(), line)
+        index += 1
     if sources:
         doc.add_heading("参考来源", level=1)
         for source in sources:
-            doc.add_paragraph(f"{source['title']}\n{source['url']}")
+            paragraph = doc.add_paragraph()
+            paragraph.add_run(source["title"]).bold = True
+            url = paragraph.add_run("\n" + source["url"])
+            url.font.color.rgb = RGBColor.from_string("276878")
+            url.font.size = Pt(9)
+    footer = section.footer.paragraphs[0]
+    footer.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    word_page = OxmlElement("w:fldSimple")
+    word_page.set(qn("w:instr"), "PAGE")
+    footer._p.append(word_page)
     result = BytesIO()
     doc.save(result)
     return result.getvalue()
+
+
+def word_inline(paragraph, text):
+    for piece in re.split(r"(\*\*[^*]+\*\*)", text):
+        if piece:
+            bold = piece.startswith("**") and piece.endswith("**")
+            paragraph.add_run(piece[2:-2] if bold else piece).bold = bold

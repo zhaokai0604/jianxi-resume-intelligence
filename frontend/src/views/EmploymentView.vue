@@ -1,6 +1,6 @@
 <script setup>
 import {
-  ArrowRight, ArrowUp, BriefcaseBusiness, FileText, GraduationCap, LayoutGrid, Menu,
+  ArrowRight, ArrowUp, BriefcaseBusiness, Check, ChevronDown, FileText, Globe, GraduationCap, LayoutGrid, Menu,
   Brain, MessageSquare, MoreHorizontal, Paperclip, Plus, Search, Settings, Sparkles, Upload, UserRound, Wrench, X,
 } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -11,6 +11,7 @@ import brandLogo from '../assets/jianxi-logo.png'
 import beianBadge from '../assets/beian-badge.png'
 import ReassessmentCard from '../components/ReassessmentCard.vue'
 import RoleEvidenceCard from '../components/RoleEvidenceCard.vue'
+import EmploymentReply from '../components/EmploymentReply.vue'
 import { usePlatform } from '../stores/platform'
 import { visibleWorkspaceGroups } from '../workspaceNavigation'
 
@@ -28,6 +29,7 @@ const region = ref('')
 const recordId = ref(null)
 const compareId = ref(null)
 const selectedSkill = ref('')
+const webEnabled = ref(true)
 const skills = ref([])
 const resumes = ref([])
 const notice = ref('')
@@ -84,7 +86,6 @@ const downloads = [
   { tool: 'export_xlsx', format: 'xlsx', label: '下载 Excel' },
   { tool: 'export_pptx', format: 'pptx', label: '下载 PPT' },
 ]
-const evidenceLabels = { ...toolLabels, use_skill: '载入技能' }
 const starters = [
   { icon: BriefcaseBusiness, label: '了解岗位', detail: '查任职要求和公开来源', prompt: '我想投设备维修，应该准备什么？' },
   { icon: FileText, label: '诊断简历', detail: '定位经历缺口，给出改写建议', prompt: '根据我的简历找出最该补充的经历。', needsResume: true },
@@ -152,10 +153,9 @@ function startWith(prompt, needsResume = false) {
 }
 
 function sendShortcut(event) {
-  if ((event.ctrlKey || event.metaKey) && !event.isComposing) {
-    event.preventDefault()
-    void send()
-  }
+  if (event.isComposing || event.keyCode === 229 || event.shiftKey) return
+  event.preventDefault()
+  if (!event.repeat) void send()
 }
 
 function showError(error) {
@@ -174,6 +174,7 @@ function restoreSettings(thread) {
   recordId.value = context.record_id || null
   compareId.value = context.compare_record_id || null
   selectedSkill.value = ''
+  if (!creatingForSend) webEnabled.value = context.web_enabled !== false
 }
 
 async function refreshSidebar() {
@@ -378,7 +379,7 @@ async function send() {
   notice.value = ''
   const context = {
     text, position: position.value, region: region.value, record_id: recordId.value,
-    compare_record_id: compareId.value, skill: selectedSkill.value || null,
+    compare_record_id: compareId.value, skill: selectedSkill.value || null, web_enabled: webEnabled.value,
   }
   try {
     if (documentFiles.value.length) context.attachments = await Promise.all(documentFiles.value.map(employmentApi.document))
@@ -579,6 +580,14 @@ function sources(turn) {
   const items = [...(turn.evidence?.search_jobs?.items || []), ...(turn.evidence?.search_public_jobs?.items || []),
     ...(turn.evidence?.search_public_web?.items || []), ...(turn.evidence?.read_public_page?.items || [])].filter((item) => item.url)
   return [...new Map(items.map((item) => [item.url, item])).values()]
+}
+
+function activitySummary(turn) {
+  if (turn.status === 'pending') return turn.activity?.steps.at(-1)?.label || '小智正在准备…'
+  const seconds = turn.activity?.seconds
+  if (!Number.isFinite(seconds)) return '查看处理过程'
+  const duration = seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`
+  return `处理过程 · 用时 ${duration}`
 }
 
 watch([accountId, () => route.params.conversationId], () => {
@@ -885,7 +894,17 @@ onBeforeUnmount(() => {
               <div class="answer-author"><span class="assistant-symbol"><Sparkles :size="16" aria-hidden="true" /></span>
                 <strong>小智</strong><small v-if="turn.skill.slug !== 'employment-agent' && turn.skill.name">{{ turn.skill.name }}</small>
               </div>
-              <p v-if="turn.answer">{{ turn.answer }}</p>
+              <details v-if="turn.activity?.steps.length" class="answer-activity" :open="turn.status === 'pending'">
+                <summary><span :role="turn.status === 'pending' ? 'status' : undefined">{{ activitySummary(turn) }}</span>
+                  <ChevronDown :size="14" aria-hidden="true" /></summary>
+                <ol>
+                  <li v-for="(step, index) in turn.activity.steps" :key="index" :class="step.status">
+                    <span class="activity-icon" aria-hidden="true"><Check v-if="step.status === 'done'" :size="12" /></span>
+                    {{ step.label }}
+                  </li>
+                </ol>
+              </details>
+              <EmploymentReply v-if="turn.answer" :text="turn.answer" />
               <div v-for="proposed in (turn.memory_proposal ? [turn.memory_proposal] : turn.memory_proposals || [])"
                 :key="proposed.kind" class="memory-card">
                 <strong>{{ memoryLabels[proposed.kind] }}</strong><p>{{ proposed.content }}</p>
@@ -897,13 +916,13 @@ onBeforeUnmount(() => {
                 <summary>本轮参考了求职记忆</summary>
                 <ul><li v-for="entry in turn.memory_used" :key="entry.id">{{ memoryLabels[entry.kind] }} · {{ entry.content }}</li></ul>
               </details>
-              <p v-if="turn.status === 'pending'" role="status">{{
+              <p v-if="turn.status === 'pending' && !turn.activity?.steps.length" role="status">{{
                 turn.skill.slug === 'reassessment' ? '正在按原岗位重新比较两个版本…' :
                   turn.skill.slug === 'employment-agent' ? '小智正在处理…' :
-                  turn.answer ? '正在补充指导建议…' : '正在调用就业工具…'
+                  turn.answer ? '正在补充指导建议…' : '正在整理资料…'
               }}</p>
-              <template v-else-if="turn.status !== 'complete'">
-                <p role="status">这条回复未完成。</p>
+              <template v-if="turn.status === 'failed' || turn.status === 'interrupted'">
+                <p v-if="!turn.answer" role="status">这条回复还没有给出结果。</p>
                 <button v-if="turn.id === latest?.id" class="employment-button" type="button" :disabled="busy" @click="retry(turn.id)">重试</button>
               </template>
               <ReassessmentCard v-if="turn.reassessment" :result="turn.reassessment" />
@@ -915,12 +934,11 @@ onBeforeUnmount(() => {
                 <a v-if="turn.evidence?.get_resume_report?.record_id" class="employment-button"
                   :href="rewriteReportUrl(turn.evidence.get_resume_report.record_id)"><FileText :size="16" />下载简历诊断报告</a>
               </div>
-              <details v-if="sources(turn).length || Object.keys(turn.evidence || {}).length">
-                <summary>查看调用依据</summary>
+              <details v-if="sources(turn).length">
+                <summary>查看参考来源</summary>
                 <ul>
-                  <li v-for="(result, tool) in turn.evidence" :key="tool">{{ evidenceLabels[tool] }}{{ result.name ? ' · ' + result.name : '' }}</li>
                   <li v-for="source in sources(turn)" :key="source.url">
-                    <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a> · {{ source.type }}
+                    <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a><template v-if="source.type"> · {{ source.type }}</template>
                   </li>
                 </ul>
               </details>
@@ -978,10 +996,14 @@ onBeforeUnmount(() => {
                   <option v-for="skill in enabledSkills" :key="skill.slug" :value="skill.slug">{{ skill.name }}</option>
                 </select>
               </label>
+              <button type="button" role="switch" aria-label="联网搜索" :aria-checked="webEnabled"
+                :disabled="busy || threadLoading" class="employment-button web-toggle" @click="webEnabled = !webEnabled">
+                <Globe :size="16" aria-hidden="true" /><span>{{ webEnabled ? '联网开' : '联网关' }}</span>
+              </button>
               <button type="button" class="employment-button context-button" :aria-expanded="showContext"
                 @click="showContext = !showContext">{{ recordId ? '已关联简历' : '岗位与简历' }}</button>
             </div>
-            <button class="employment-primary send-button" type="submit" title="发送（Ctrl / ⌘ + Enter）"
+            <button class="employment-primary send-button" type="submit" title="Enter 发送 · Shift + Enter 换行"
               :disabled="!canSend"><ArrowUp :size="18" />发送</button>
           </div>
           <div v-if="activeResume || position || attachedNames.length" class="composer-context" aria-label="当前对话依据">
@@ -1123,6 +1145,15 @@ onBeforeUnmount(() => {
 .employment-answer a { color: #1c5297; }
 .employment-answer details { width: fit-content; max-width: 100%; margin: 9px 0; padding: 6px 10px; border-radius: 7px; background: #f0f5fa; }
 .employment-answer ul { padding-left: 20px; }
+.employment-answer .answer-activity { width: min(100%, 450px); margin: 8px 0 10px; padding: 0; background: transparent; }
+.answer-activity summary { display: inline-flex; align-items: center; gap: 5px; padding: 4px 0; color: var(--muted); font-size: 13px; cursor: pointer; list-style: none; }
+.answer-activity summary::-webkit-details-marker { display: none; }
+.answer-activity[open] summary svg { transform: rotate(180deg); }
+.answer-activity ol { display: grid; gap: 7px; margin: 4px 0 0 2px; padding: 2px 0 4px 14px; border-left: 1px solid var(--line); list-style: none; }
+.answer-activity li { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; }
+.activity-icon { width: 16px; height: 16px; display: inline-grid; flex: 0 0 16px; place-items: center; border-radius: 50%; background: #eaf2fc; color: #1b568e; }
+.answer-activity li.running .activity-icon { box-shadow: inset 0 0 0 4px #e4effd; background: #2d6ca5; }
+.answer-activity li.limited .activity-icon { box-shadow: inset 0 0 0 5px #f8eddb; background: #a0672a; }
 
 .composer-region { flex-shrink: 0; padding: 8px clamp(16px, 5vw, 64px) 4px; }
 .employment-compose { position: relative; width: min(100%, var(--chat-width)); margin: 0 auto; padding: 10px 12px; border: 1px solid #c8d7e9; border-radius: 18px; background: #fff; box-shadow: 0 8px 24px #173c6c12; }
@@ -1136,6 +1167,7 @@ onBeforeUnmount(() => {
 .compose-actions { flex-wrap: nowrap; align-items: flex-end; justify-content: space-between; }
 .compose-controls { display: flex; min-width: 0; align-items: center; flex-wrap: wrap; gap: 6px; }
 .compose-controls > .employment-button, .skill-picker { white-space: nowrap; }
+.web-toggle[aria-checked="true"] { background: #eaf4ff; border-color: #b7ceed; color: #174d85; }
 .employment-context, .skill-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .employment-context { padding: 4px 0 9px; border-bottom: 1px solid var(--line); }
 .employment-context label, .skill-form label:not(.inline-field) { display: grid; min-width: 0; gap: 3px; font-size: 13px; }

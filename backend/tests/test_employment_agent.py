@@ -178,6 +178,53 @@ def test_model_reads_multiple_attachments_across_turns(client, monkeypatch):
     assert ask(attachments=[attach("新材料.txt", "完善签收流程")]) == ["清单.csv", "行动.md", "新材料.txt"]
 
 
+def test_web_search_returns_results_after_progress_and_can_be_disabled(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+    calls = []
+
+    def search(position, region):
+        calls.append((position, region))
+        return {"status": "ok", "items": [{"title": "公开电商运营岗位", "url": "https://example.org/job",
+                                           "snippet": "要求熟悉商品上架、数据复盘。", "type": "公开招聘线索"}]}
+
+    monkeypatch.setattr(employment_agent, "search_web", search)
+    sequence = iter(["waiting", "search", "waiting", "answer", "off"])
+
+    def completion(config, messages, tools):
+        action = next(sequence)
+        names = {tool["function"]["name"] for tool in tools}
+        if action == "waiting":
+            return {"content": "正在为你搜索杭州地区近期公开的电商运营岗位招聘信息。"}
+        if action == "search":
+            assert "search_public_jobs" in names
+            return {"tool_calls": [{"id": "search_call", "type": "function", "function": {
+                "name": "search_public_jobs", "arguments": dumps({"position": "电商运营", "region": "杭州"})}}]}
+        if action == "answer":
+            return {"content": "公开来源列出商品上架和数据复盘要求。\n模型配置：内部测试参数"}
+        assert not (employment_model.WEB_TOOLS & names)
+        return {"content": "由于当前系统设置中 `web_enabled` 为 false（联网功能已关闭），无法核实最新岗位。"}
+
+    monkeypatch.setattr(employment_model, "model_completion", completion)
+    path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
+    question = "杭州的电商运营岗位最近在招什么？"
+    assert client.post(f"{path}/turns", json={"request_key": str(uuid4()), "text": question, "web_enabled": True}).status_code == 202
+    first = client.get(path).json()["turns"][-1]
+    assert first["status"] == "complete" and first["answer"] == "公开来源列出商品上架和数据复盘要求。"
+    assert calls == [("电商运营", "杭州")]
+    assert {"label": "已查找公开招聘资料", "status": "done"} in first["activity"]["steps"]
+    assert client.post(f"{path}/turns", json={"request_key": str(uuid4()), "text": question, "web_enabled": False}).status_code == 202
+    second = client.get(path).json()["turns"][-1]
+    assert second["context"]["web_enabled"] is False and second["status"] == "complete"
+    assert second["answer"] == "由于联网已关闭，无法核实最新岗位。"
+    assert not (employment_model.WEB_TOOLS & second["evidence"].keys())
+    assert len(calls) == 1
+
+
 def test_conversation_persistence_mcp_and_account_boundary(client, monkeypatch):
     login(client)
     seen = []
