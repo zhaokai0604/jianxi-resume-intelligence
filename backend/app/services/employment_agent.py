@@ -418,9 +418,11 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
 
     @server.tool()
     def export_pptx(title: str, summary: str, slides: Annotated[list[SlideData], Field(min_length=1, max_length=10)]) -> dict:
-        """生成可编辑 PowerPoint，自动做封面。slides 每页填 title 和 points（1–5 个要点）。summary 写给用户看。"""
+        """生成可编辑 PowerPoint。封面由 title 自动生成，slides 只传正文页，每页填 title 和 points。summary 写给用户看。"""
         title = office_text(title, 80)
         pages = prepare_slides(slides)
+        if pages and ("封面" in pages[0]["title"] or pages[0]["title"] == title):
+            pages = pages[1:]
         if not title or not pages:
             return {"status": "invalid_content", "title": title}
         return {"status": "ok", "title": title, "summary": office_text(summary, 600), "slides": pages,
