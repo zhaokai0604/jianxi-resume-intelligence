@@ -29,6 +29,7 @@ from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, 
 from app.services.employment_documents import read_attachment, render_word
 from app.services.employment_memory import memory_enabled, memory_payload, memory_scope, validate_memory
 from app.services.employment_model import MODEL_SKILL, model_agent_enabled
+from app.services.employment_office import ARTIFACTS, EXPORT_TOOLS, render_pptx, render_xlsx
 from app.services.platform_service import create_single_analysis_job
 from app.services.rate_limit import check_rate_limit
 from app.services.report import export_stem
@@ -147,8 +148,8 @@ def turn_payload(row, now=None):
     if document:
         context["document_name"] = document["filename"]
     evidence = {key: value for key, value in row.evidence.items() if not key.startswith("memory_") and key != "reassessment"}
-    if word := evidence.get("export_word"):
-        evidence["export_word"] = {key: value for key, value in word.items() if key != "body"}
+    for name in EXPORT_TOOLS & evidence.keys():
+        evidence[name] = {key: value for key, value in evidence[name].items() if key not in {"body", "sheets", "slides"}}
     return {
         "id": row.id, "request_key": row.request_key, "text": row.user_text,
         "answer": row.answer, "status": status, "context": context,
@@ -187,16 +188,24 @@ def read_conversation(conversation_id: int, actor: ActorContext = Depends(signed
     return {"id": item.id, "title": item.title, "turns": [turn_payload(row) for row in reversed(rows)]}
 
 
-@router.get("/conversations/{conversation_id}/turns/{turn_id}/word")
-def download_word(conversation_id: int, turn_id: int, actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+@router.get("/conversations/{conversation_id}/turns/{turn_id}/{format}")
+def download_artifact(conversation_id: int, turn_id: int, format: Literal["word", "xlsx", "pptx"],
+                      actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
     item = find_conversation(db, actor, conversation_id)
     row = db.get(EmploymentTurn, turn_id)
-    word = row.evidence.get("export_word") if row and row.conversation_id == item.id and row.status == "complete" else None
-    if not word or word.get("status") != "ok" or not word.get("body"):
-        raise HTTPException(404, "未找到此 Word 附件")
-    filename = quote(export_stem(word["title"], "就业指导") + ".docx")
-    return Response(render_word(word["title"], word["body"], word.get("sources") or []),
-                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    key, extension, media_type = ARTIFACTS[format]
+    output = row.evidence.get(key) if row and row.conversation_id == item.id and row.status == "complete" else None
+    if not output or output.get("status") != "ok":
+        raise HTTPException(404, "未找到此文件附件")
+    sources = output.get("sources") or []
+    if format == "word":
+        content = render_word(output["title"], output["body"], sources)
+    elif format == "xlsx":
+        content = render_xlsx(output["sheets"], sources)
+    else:
+        content = render_pptx(output["title"], output["slides"], sources)
+    filename = quote(export_stem(output["title"], "就业指导") + "." + extension)
+    return Response(content, media_type=media_type,
                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}", "Cache-Control": "private, no-store"})
 
 

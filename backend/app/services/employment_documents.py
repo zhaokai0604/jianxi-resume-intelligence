@@ -25,8 +25,8 @@ def safe_text(text):
 
 def read_attachment(filename, encoded):
     suffix = Path(filename).suffix.lower()
-    if suffix not in {".docx", ".pdf", ".txt", ".md"}:
-        raise ValueError("请上传 Word、PDF、TXT 或 Markdown 文档。")
+    if suffix not in {".docx", ".pdf", ".txt", ".md", ".xlsx", ".csv", ".pptx"}:
+        raise ValueError("请上传 Word、PDF、TXT、Markdown、Excel、CSV 或 PowerPoint。")
     try:
         data = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -36,10 +36,15 @@ def read_attachment(filename, encoded):
     buffer = BytesIO(data)
     page_limit_reached = False
     try:
-        if suffix == ".docx":
+        if suffix in {".docx", ".xlsx", ".pptx"}:
             with ZipFile(buffer) as archive:
                 if sum(item.file_size for item in archive.infolist()) > 20 * 1024 * 1024:
-                    raise ValueError("Word 解压后体积过大。")
+                    raise ValueError("Office 文件解压后体积过大。")
+        if suffix in {".xlsx", ".csv", ".pptx"}:
+            from app.services.employment_office import read_office
+
+            text, page_limit_reached = read_office(buffer, suffix)
+        elif suffix == ".docx":
             doc = Document(buffer)
             paragraphs = [paragraph.text for paragraph in doc.paragraphs]
             paragraphs.extend(" | ".join(cell.text for cell in row.cells) for table in doc.tables for row in table.rows)

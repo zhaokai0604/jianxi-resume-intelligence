@@ -72,9 +72,17 @@ const toolLabels = {
   prepare_interview: '生成面试题',
   read_document: '阅读文档',
   search_public_web: '检索公开资料',
+  read_public_page: '阅读公开网页',
   export_word: '整理 Word',
+  export_xlsx: '整理 Excel',
+  export_pptx: '制作 PPT',
   get_resume_report: '获取原诊断报告',
 }
+const downloads = [
+  { tool: 'export_word', format: 'word', label: '下载 Word' },
+  { tool: 'export_xlsx', format: 'xlsx', label: '下载 Excel' },
+  { tool: 'export_pptx', format: 'pptx', label: '下载 PPT' },
+]
 const evidenceLabels = { ...toolLabels, use_skill: '载入技能' }
 const starters = [
   { icon: BriefcaseBusiness, label: '了解岗位', detail: '查任职要求和公开来源', prompt: '我想投设备维修，应该准备什么？' },
@@ -500,7 +508,7 @@ async function saveSkill() {
 
 function sources(turn) {
   const items = [...(turn.evidence?.search_jobs?.items || []), ...(turn.evidence?.search_public_jobs?.items || []),
-    ...(turn.evidence?.search_public_web?.items || [])].filter((item) => item.url)
+    ...(turn.evidence?.search_public_web?.items || []), ...(turn.evidence?.read_public_page?.items || [])].filter((item) => item.url)
   return [...new Map(items.map((item) => [item.url, item])).values()]
 }
 
@@ -824,8 +832,9 @@ onBeforeUnmount(() => {
               <ReassessmentCard v-if="turn.reassessment" :result="turn.reassessment" />
               <RoleEvidenceCard v-if="turn.evidence?.read_diagnosis?.role_review" :review="turn.evidence.read_diagnosis.role_review" />
               <div v-if="turn.status === 'complete'" class="employment-actions">
-                <a v-if="turn.evidence?.export_word?.status === 'ok'" class="employment-button"
-                  :href="employmentApi.wordUrl(current.id, turn.id)"><FileText :size="16" />下载 Word</a>
+                <a v-for="file in downloads.filter((item) => turn.evidence?.[item.tool]?.status === 'ok')"
+                  :key="file.format" class="employment-button" :href="employmentApi.artifactUrl(current.id, turn.id, file.format)">
+                  <FileText :size="16" />{{ file.label }}</a>
                 <a v-if="turn.evidence?.get_resume_report?.record_id" class="employment-button"
                   :href="rewriteReportUrl(turn.evidence.get_resume_report.record_id)"><FileText :size="16" />下载简历诊断报告</a>
               </div>
@@ -865,7 +874,7 @@ onBeforeUnmount(() => {
             </label>
             <label class="employment-button upload-button">
               <FileText :size="16" />附加文档
-              <input type="file" aria-label="附加文档" accept=".docx,.pdf,.txt,.md" :disabled="busy" @change="chooseDocument" />
+              <input type="file" aria-label="附加文档" accept=".docx,.pdf,.txt,.md,.xlsx,.csv,.pptx" :disabled="busy" @change="chooseDocument" />
             </label>
             <button v-if="recordId" type="button" class="employment-button context-button"
               :disabled="busy || uploadBusy || threadLoading || latest?.status === 'pending'"

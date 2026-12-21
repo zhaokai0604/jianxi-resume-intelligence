@@ -117,7 +117,7 @@ export const employmentApi = {
   document: async (file) => ({
     filename: file.name, content_base64: await fileToBase64(file), confirmed_public_or_deidentified: true,
   }),
-  wordUrl: (id, turnId) => `${API_BASE}/employment/conversations/${id}/turns/${turnId}/word`,
+  artifactUrl: (id, turnId, format) => `${API_BASE}/employment/conversations/${id}/turns/${turnId}/${format}`,
   reassess: async (id, file, baseRecordId, requestKey) => employmentJson(`/conversations/${id}/reassessments`, 'POST', {
     request_key: requestKey, filename: file.name, base_record_id: baseRecordId, content_base64: await fileToBase64(file),
   }),

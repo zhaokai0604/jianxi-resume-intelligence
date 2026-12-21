@@ -4,6 +4,8 @@ from io import BytesIO
 from uuid import uuid4
 
 from docx import Document
+from openpyxl import load_workbook
+from pptx import Presentation
 
 from app.core.database import SessionLocal
 from app.models.employment_agent import EmploymentTurn
@@ -81,6 +83,57 @@ def test_model_selects_tools_for_document_and_remembers_turn(client, monkeypatch
     assert any(message["role"] == "assistant" and "补充实际覆盖的模块" in message["content"] for message in transcripts[-1])
     client.post("/api/auth/logout")
     assert client.get(word_path).status_code == 401
+
+
+def test_model_delivers_editable_office_files_with_page_source(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+    url = "https://example.org/training"
+    monkeypatch.setattr(employment_agent, "fetch_public_page", lambda address: {
+        "status": "ok", "title": "实训目录", "url": address, "text": "两项公开实训课程"
+    })
+    actions = iter([
+        [("read_public_page", {"url": url})],
+        [("export_pptx", "not JSON")],
+        [("export_xlsx", {"title": "实训表", "summary": "整理了数据", "sheets": [
+            {"name": "清单", "columns": ["项目", "课时"], "rows": [["识别标签", 4], ["=样例文字", 2]]}]}),
+         ("export_pptx", {"title": "实训展示", "summary": "整理了展示资料",
+                          "slides": [{"title": "课程安排", "points": ["识别标签 4 课时"]}]})],
+    ])
+
+    def completion(config, messages, tools):
+        for message in messages:
+            for call in message.get("tool_calls", []):
+                assert isinstance(loads(call["function"]["arguments"], None), dict)
+        available = {tool["function"]["name"] for tool in tools}
+        calls = []
+        for index, (name, args) in enumerate(next(actions)):
+            assert name in available
+            calls.append({"id": f"{name}-{len(messages)}-{index}", "type": "function",
+                          "function": {"name": name, "arguments": args if isinstance(args, str) else dumps(args)}})
+        return {"tool_calls": calls}
+
+    monkeypatch.setattr(employment_model, "model_completion", completion)
+    path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
+    assert client.post(f"{path}/turns", json={"request_key": str(uuid4()),
+                       "text": f"整理网页 {url}，输出 Excel 和 PPT。"}).status_code == 202
+    turn = client.get(path).json()["turns"][0]
+    assert turn["status"] == "complete", turn
+    assert "text" not in turn["evidence"]["read_public_page"]
+    assert "sheets" not in turn["evidence"]["export_xlsx"] and "slides" not in turn["evidence"]["export_pptx"]
+    base = f"{path}/turns/{turn['id']}"
+    sheet = load_workbook(BytesIO(client.get(f"{base}/xlsx").content))
+    assert sheet.active["B2"].value == 4 and sheet.active["A3"].data_type == "s"
+    assert sheet["参考来源"]["B2"].value == url
+    deck = Presentation(BytesIO(client.get(f"{base}/pptx").content))
+    assert len(deck.slides) == 3
+    assert any(shape.has_text_frame and "识别标签" in shape.text for shape in deck.slides[1].shapes)
+    client.post("/api/auth/logout")
+    assert client.get(f"{base}/pptx").status_code == 401
 
 
 def test_conversation_persistence_mcp_and_account_boundary(client, monkeypatch):

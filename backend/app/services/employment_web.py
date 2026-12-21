@@ -1,0 +1,102 @@
+"""Read text from explicitly sourced public HTTPS pages."""
+
+import http.client
+import ipaddress
+import re
+import socket
+import ssl
+from html.parser import HTMLParser
+from time import monotonic
+from urllib.parse import quote, urlsplit
+
+from app.services.employment_documents import safe_text
+
+BODY_LIMIT = 640_000
+
+
+class PageText(HTMLParser):
+    IGNORED = {"script", "style", "noscript", "head", "svg", "nav", "footer"}
+    BLOCK = {"p", "div", "li", "br", "h1", "h2", "h3", "h4", "td", "section", "article"}
+
+    def __init__(self):
+        super().__init__()
+        self.skipped = []
+        self.title = ""
+        self.parts = []
+        self.title_open = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.IGNORED:
+            self.skipped.append(tag)
+        if tag in self.BLOCK and not self.skipped:
+            self.parts.append("\n")
+        if tag == "title":
+            self.title_open = True
+
+    def handle_endtag(self, tag):
+        if self.skipped and tag == self.skipped[-1]:
+            self.skipped.pop()
+        if tag in self.BLOCK and not self.skipped:
+            self.parts.append("\n")
+        if tag == "title":
+            self.title_open = False
+
+    def handle_data(self, data):
+        if self.title_open:
+            self.title += data[:180]
+        elif not self.skipped:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+
+def fetch_public_page(url):
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.port not in (443, None) or re.search(r"[\x00-\x20\\]", url)):
+            return {"status": "invalid_public_url"}
+        host = parsed.hostname.encode("idna").decode("ascii")
+        if "." not in host:
+            return {"status": "invalid_public_url"}
+        answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        addresses = [ipaddress.ip_address(entry[4][0]) for entry in answers]
+        if not addresses or any(not address.is_global or address.is_multicast for address in addresses):
+            return {"status": "invalid_public_url"}
+        address = next((entry[4][0] for entry in answers if entry[0] == socket.AF_INET), answers[0][4][0])
+        connection = http.client.HTTPSConnection(host, timeout=5, context=ssl.create_default_context())
+        # Pin the vetted address while retaining normal hostname/SNI certificate verification.
+        connection._create_connection = lambda _endpoint, timeout, source_address: socket.create_connection(
+            (address, 443), timeout, source_address
+        )
+        wire_path = quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~")
+        if parsed.query:
+            wire_path += "?" + quote(parsed.query, safe="/?%:@!$&'()*+,;=-._~")
+        started = monotonic()
+        try:
+            connection.request("GET", wire_path, headers={"User-Agent": "ZhituResearch/1.0", "Accept": "text/html,text/plain"})
+            response = connection.getresponse()
+            if response.status != 200 or response.headers.get_content_type() not in {"text/html", "text/plain"}:
+                return {"status": "unavailable"}
+            chunks = bytearray()
+            while len(chunks) < BODY_LIMIT:
+                if monotonic() - started > 9:
+                    return {"status": "unavailable"}
+                chunk = response.read1(min(32_000, BODY_LIMIT - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            raw = chunks.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+            title = host
+            if response.headers.get_content_type() == "text/html":
+                parser = PageText()
+                parser.feed(raw)
+                raw = "".join(parser.parts)
+                title = parser.title.strip() or host
+        finally:
+            connection.close()
+    except (ValueError, LookupError, OSError, http.client.HTTPException):
+        return {"status": "unavailable"}
+    text = safe_text("\n".join(line.strip() for line in raw.splitlines() if line.strip())).strip()
+    if len(text) < 40:
+        return {"status": "empty"}
+    return {"status": "ok", "title": safe_text(title)[:180], "url": url, "text": text[:5700],
+            "truncated": len(chunks) >= BODY_LIMIT or len(text) > 5700}

@@ -6,12 +6,14 @@ import os
 import re
 from functools import partial
 from time import monotonic
+from typing import Annotated
 from urllib.parse import urlsplit
 
 import anyio
 import requests
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
+from pydantic import Field
 from sqlalchemy import select, update
 
 from app.core.database import SessionLocal
@@ -22,7 +24,9 @@ from app.services.employment_coaching import coaching_reply, update_coaching_fac
 from app.services.employment_documents import safe_text
 from app.services.employment_memory import memory_enabled, memory_proposal, recall_memory
 from app.services.employment_model import MODEL_SKILL, ModelUnavailable, run_model, tool_for_display, tool_for_model
+from app.services.employment_office import EXPORT_TOOLS, SlideData, WorksheetData, office_text, prepare_sheets, prepare_slides
 from app.services.employment_standards import review_resume
+from app.services.employment_web import fetch_public_page
 from app.services.external_evidence import build_external_evidence
 from app.services.interview_engine import build_interview_prep
 from app.services.job_market import list_public_jobs
@@ -35,7 +39,7 @@ from app.utils.time import utc_now
 
 logger = logging.getLogger(__name__)
 TOOL_NAMES = {"search_jobs", "read_diagnosis", "compare_versions", "prepare_interview", "search_public_jobs"}
-TOOL_NAMES.update({"read_document", "search_public_web", "export_word", "get_resume_report"})
+TOOL_NAMES.update({"read_document", "search_public_web", "read_public_page", "get_resume_report", *EXPORT_TOOLS})
 BUILTIN_SKILLS = [
     {"slug": "job-search", "name": "岗位查询", "description": "查询岗位要求和公开招聘来源",
      "keywords": ["岗位", "招聘", "要求", "投", "适合"], "tools": ["search_jobs", "search_public_jobs"]},
@@ -45,11 +49,19 @@ BUILTIN_SKILLS = [
     {"slug": "interview", "name": "面试训练", "description": "依据岗位生成面试练习题",
      "keywords": ["面试", "出题", "面试题"], "tools": ["search_jobs", "search_public_jobs", "prepare_interview"]},
     {"slug": "document-work", "name": "文档处理", "description": "阅读公开或脱敏的文档，提取要点、比较或改写并导出 Word",
+     "instructions": "按读者和目的组织正文，保留关键事实、行动项和出处。直接交付可编辑 Word。",
      "keywords": [], "tools": ["read_document", "export_word"]},
-    {"slug": "public-research", "name": "公开资料检索", "description": "查找岗位、职业标准、招聘公告和其他公开资料并引用来源",
-     "keywords": [], "tools": ["search_jobs", "search_public_jobs", "search_public_web"]},
+    {"slug": "spreadsheet-work", "name": "表格整理", "description": "读取 Excel 或 CSV，整理统计、对比和结构化数据并生成 Excel",
+     "instructions": "保留列名和单位，把可计算的值保留为数字，区分原始值、汇总和未知值。可按内容分工作表。",
+     "keywords": [], "tools": ["read_document", "export_xlsx"]},
+    {"slug": "presentation-work", "name": "PPT 制作", "description": "读演示文稿或文字材料，制作可编辑 PowerPoint 幻灯片",
+     "instructions": "每页聚焦一个观点，标题明确，正文突出可核实的事实和证据，字数适合投屏。",
+     "keywords": [], "tools": ["read_document", "export_pptx"]},
+    {"slug": "public-research", "name": "网页资料整理", "description": "搜索或读取用户给出的公开网页，核对信息、引用来源并整理成文件",
+     "instructions": "优先阅读原始来源。区分已读原文和仅有搜索摘要，标出信息日期，可整理成 Word、Excel 或 PPT。",
+     "keywords": [], "tools": ["search_public_web", "read_public_page", "export_word", "export_xlsx", "export_pptx"]},
 ]
-BUILTIN_SKILLS = [{**skill, "instructions": "", "version": 2 if skill["slug"] == "resume-review" else 1,
+BUILTIN_SKILLS = [{"instructions": "", **skill, "version": 2 if skill["slug"] == "resume-review" else 1,
                    "builtin": True, "enabled": True} for skill in BUILTIN_SKILLS]
 
 
@@ -111,6 +123,17 @@ def clean_url(value):
         return value if parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username else ""
     except ValueError:
         return ""
+
+
+def sourced_urls(evidence):
+    sources = {}
+    for key in ("search_jobs", "search_public_jobs", "search_public_web", "read_public_page"):
+        result = (evidence or {}).get(key) or {}
+        for item in result.get("items") or [result]:
+            url = clean_url(item.get("url") or "")
+            if url and item.get("title"):
+                sources[url] = {"title": office_text(item["title"], 180), "url": url}
+    return sources
 
 
 def useful_search_title(title, position=""):
@@ -348,7 +371,7 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
 
     @server.tool()
     def read_document() -> dict:
-        """阅读会话中的普通附件，例如招聘公告、岗位说明或学习资料。它和会话关联的简历是两个独立对象。"""
+        """读取会话附件：Word、PDF、TXT、Markdown、Excel、CSV 或 PPT。普通附件和已关联的简历独立。"""
         document = context.get("document")
         return {"status": "ok", **document} if document else {"status": "missing_document"}
 
@@ -361,6 +384,13 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
         return await anyio.to_thread.run_sync(partial(search_with_qwen, topic, "", general=True))
 
     @server.tool()
+    async def read_public_page(url: str) -> dict:
+        """阅读用户给出的 HTTPS 网页或搜索结果的公开网页正文。网址按原样传入。"""
+        if url not in sourced_urls(evidence) and url not in context.get("provided_urls", ()):
+            return {"status": "source_not_available"}
+        return await anyio.to_thread.run_sync(fetch_public_page, url)
+
+    @server.tool()
     def get_resume_report() -> dict:
         """Prepare access to the existing downloadable Word diagnosis report for the attached resume."""
         with SessionLocal() as db:
@@ -370,16 +400,31 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
     @server.tool()
     def export_word(title: str, body: str) -> dict:
         """Create a downloadable Word attachment with complete text. Use Markdown headings and simple bullets."""
-        title = safe_text(title).strip()[:80]
-        body = safe_text(body).strip()[:10000]
+        title = office_text(title, 80)
+        body = office_text(body, 10000)
         if not title or not body:
             return {"status": "missing_content", "title": title}
-        sources = {}
-        for key in ("search_jobs", "search_public_jobs", "search_public_web"):
-            for item in ((evidence or {}).get(key) or {}).get("items", []):
-                if item.get("url"):
-                    sources[item["url"]] = {"title": item["title"], "url": item["url"]}
-        return {"status": "ok", "title": title, "body": body, "sources": list(sources.values())}
+        return {"status": "ok", "title": title, "body": body, "sources": list(sourced_urls(evidence).values())[:12]}
+
+    @server.tool()
+    def export_xlsx(title: str, summary: str, sheets: Annotated[list[WorksheetData], Field(min_length=1, max_length=5)]) -> dict:
+        """生成可下载 Excel。每张表填 name、columns、rows。数值使用 JSON 数字。summary 写给用户看。"""
+        title = office_text(title, 80)
+        tables = prepare_sheets(sheets)
+        if not title or not tables:
+            return {"status": "invalid_content", "title": title}
+        return {"status": "ok", "title": title, "summary": office_text(summary, 600), "sheets": tables,
+                "sources": list(sourced_urls(evidence).values())[:12]}
+
+    @server.tool()
+    def export_pptx(title: str, summary: str, slides: Annotated[list[SlideData], Field(min_length=1, max_length=10)]) -> dict:
+        """生成可编辑 PowerPoint，自动做封面。slides 每页填 title 和 points（1–5 个要点）。summary 写给用户看。"""
+        title = office_text(title, 80)
+        pages = prepare_slides(slides)
+        if not title or not pages:
+            return {"status": "invalid_content", "title": title}
+        return {"status": "ok", "title": title, "summary": office_text(summary, 600), "slides": pages,
+                "sources": list(sourced_urls(evidence).values())[:12]}
 
     @server.tool()
     def use_skill(slug: str) -> dict:
@@ -605,6 +650,9 @@ async def run_turn(turn_id, attempt):
                           if old.context.get("record_id") == context.get("record_id")
                           and (old.evidence.get("read_diagnosis") or {}).get("status") == "ok"), None)
             prior_review = tool_for_model("read_diagnosis", prior) if prior else None
+            provided_urls = {url for old in earlier for url in sourced_urls(old.evidence)}
+            for content in [message, *(old.user_text for old in earlier)]:
+                provided_urls.update(match.rstrip("。！？；，,.)]") for match in re.findall(r"https://[^\s<>\u3000\u3002\uFF0C，。]+", content))
             custom = db.scalars(select(EmploymentSkill).where(EmploymentSkill.organization_id == org_id)
                                 .order_by(EmploymentSkill.id).limit(100)).all()
             skills = [*BUILTIN_SKILLS, *(item.definition for item in custom if item.definition.get("enabled"))]
@@ -632,14 +680,15 @@ async def run_turn(turn_id, attempt):
                 raise InterruptedError
 
         effective = dict(context)
+        effective["provided_urls"] = provided_urls
         for kind in ("position", "region"):
             if not effective.get(kind) and kind in memories:
                 effective[kind] = memories[kind]["content"]
         server = make_mcp_server(user_id, org_id, effective, TOOL_NAMES, evidence=evidence, skills=skills)
         try:
             answer = await run_model(server, history, message, effective, skills, evidence, progress, prior_review)
-            values = {"answer": answer, "status": "complete", "evidence": {**visible(),
-                      **({"export_word": evidence["export_word"]} if "export_word" in evidence else {})}}
+            values = {"answer": answer, "status": "complete", "evidence": {
+                **visible(), **{name: evidence[name] for name in EXPORT_TOOLS if name in evidence}}}
         except InterruptedError:
             return
         except ModelUnavailable as exc:
