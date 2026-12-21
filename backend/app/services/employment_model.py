@@ -22,6 +22,7 @@ SYSTEM = """你是职途智诊，帮助职业院校学生完成就业任务。�
 能直接回答时直接回答，缺关键信息时追问。Skill 是可选任务指南，可用 use_skill 读取，简单问题无需读取。
 先识别用户要求交付的所有事项。每次收到工具结果后，检查还有哪些事项未执行。只要有可用工具，就继续调用；
 例如用户同时要求读文档、联网核实、对照简历和导出，应在实际完成这些事项或收到对应工具错误后才写最终答复。
+一个公开搜索工具返回有效来源后，优先使用已得到的来源推进下一步。只在用户要求多个来源或资料不足时扩大搜索。
 会话资料状态由服务端核验。has_resume=true 表示已关联一份独立的简历记录，可用 read_diagnosis 读取；
 has_document 表示另一份普通文档，两者可以同时存在。未调用 read_diagnosis 前不要自行判断简历缺失。
 要读已附招聘或其他文档，用 read_document。查岗位时可以先查岗位库，库不足或用户明确要求联网时查公开网页；
@@ -104,11 +105,14 @@ async def run_model(server, history, message, context, skills, evidence, progres
         listed = await client.list_tools()
         tools = [{"type": "function", "function": {"name": item.name, "description": item.description or "",
                                                   "parameters": item.inputSchema}} for item in listed.tools]
-        allowed = {item.name for item in listed.tools}
-        for _ in range(8):
+        used = {}
+        for step in range(10):
             if monotonic() - started > 120:
                 break
-            response = await anyio.to_thread.run_sync(model_completion, config, messages, tools)
+            available = [tool for tool in tools if used.get(tool["function"]["name"], 0) < (
+                2 if tool["function"]["name"] in {"read_diagnosis", "search_jobs"} else 1)]
+            allowed = {tool["function"]["name"] for tool in available}
+            response = await anyio.to_thread.run_sync(model_completion, config, messages, available)
             calls = response.get("tool_calls") or []
             if not calls:
                 answer = str(response.get("content") or "").strip()
@@ -131,6 +135,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 else:
                     signature = (name, json.dumps(parsed, ensure_ascii=False, sort_keys=True))
                     if signature not in completed_calls:
+                        used[name] = used.get(name, 0) + 1
                         result = await client.call_tool(name, parsed)
                         data = result.structuredContent
                         if not result.isError and data is None and len(result.content) == 1 and result.content[0].type == "text":
@@ -153,4 +158,6 @@ async def run_model(server, history, message, context, skills, evidence, progres
             word = evidence.get("export_word") or {}
             if word.get("status") == "ok":
                 return word["body"]
+            if step >= 3:
+                messages.append({"role": "user", "content": "请继续处理我原来请求里尚未完成的事项。已有结果可直接复用。"})
     raise ModelUnavailable("本轮调用超时或未得到完整答复，请缩小任务范围后重试。")

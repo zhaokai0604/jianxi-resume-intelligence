@@ -51,7 +51,8 @@ def test_model_selects_tools_for_document_and_remembers_turn(client, monkeypatch
 
     def completion(config, messages, tools):
         transcripts.append(list(messages))
-        assert any(tool["function"]["name"] == "read_document" for tool in tools)
+        if len(transcripts) == 1:
+            assert any(tool["function"]["name"] == "read_document" for tool in tools)
         call = next(requested_tools)
         if call is None:
             return {"content": "已完成岗位对照，请补充本人负责的模块。"}
