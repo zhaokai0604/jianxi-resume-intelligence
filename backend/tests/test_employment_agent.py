@@ -217,6 +217,7 @@ def test_web_search_returns_results_after_progress_and_can_be_disabled(client, m
     assert first["status"] == "complete" and first["answer"] == "公开来源列出商品上架和数据复盘要求。"
     assert calls == [("电商运营", "杭州")]
     assert {"label": "已查找公开招聘资料", "status": "done"} in first["activity"]["steps"]
+    assert first["activity"]["steps"][-1] == {"label": "已整理答复", "status": "done"}
     assert client.post(f"{path}/turns", json={"request_key": str(uuid4()), "text": question, "web_enabled": False}).status_code == 202
     second = client.get(path).json()["turns"][-1]
     assert second["context"]["web_enabled"] is False and second["status"] == "complete"

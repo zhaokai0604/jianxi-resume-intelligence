@@ -35,6 +35,7 @@ ACTIVITY_LABELS = {
     "export_word": ("正在整理 Word", "已整理 Word"),
     "export_xlsx": ("正在整理表格", "已整理表格"),
     "export_pptx": ("正在制作演示文稿", "已制作演示文稿"),
+    "review_sources": ("正在核对查到的资料", "已核对已有线索"),
     "write_answer": ("正在整理答复", "已整理答复"),
 }
 MODEL_URL = re.compile(
@@ -185,7 +186,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
     completed_calls = {}
     provider_failure = None
     repairs = 0
-    writing = False
+    reviewing = False
     async with create_connected_server_and_client_session(server) as client:
         listed = await client.list_tools()
         tools = [{"type": "function", "function": {"name": item.name, "description": item.description or "",
@@ -279,9 +280,9 @@ async def run_model(server, history, message, context, skills, evidence, progres
                          if evidence.get(name, {}).get("status") == "ok"]
             if artifacts:
                 return "\n\n".join(user_answer(item.get("body") or item.get("summary") or item["title"]) for item in artifacts)
-            if not writing and WEB_TOOLS & evidence.keys():
-                writing = True
-                await progress("write_answer")
+            if not reviewing and WEB_TOOLS & evidence.keys():
+                reviewing = True
+                await progress("review_sources")
             if step >= 3:
                 messages.append({"role": "user", "content": "请继续处理我原来请求里尚未完成的事项。已有结果可直接复用。"})
     if WEB_TOOLS & evidence.keys():

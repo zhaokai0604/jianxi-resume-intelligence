@@ -698,7 +698,7 @@ async def run_turn(turn_id, attempt):
         started = monotonic()
         activity = []
 
-        def activity_step(name, payload, *, finish=False):
+        def activity_step(name, payload):
             label = ACTIVITY_LABELS.get(name)
             if not label:
                 return
@@ -706,8 +706,6 @@ async def run_turn(turn_id, attempt):
                 if step["status"] == "running":
                     step["status"] = "done"
                     step["label"] = ACTIVITY_LABELS[step["key"]][1]
-            if finish:
-                return
             if payload is None:
                 activity.append({"key": name, "status": "running", "label": label[0]})
             else:
@@ -745,7 +743,8 @@ async def run_turn(turn_id, attempt):
         try:
             await progress("understand")
             answer = await run_model(server, history, message, effective, skills, evidence, progress, prior_review)
-            activity_step("write_answer", None, finish=True)
+            activity_step("write_answer", None)
+            activity_step("write_answer", {"status": "ok"})
             values = {"answer": answer, "status": "complete", "evidence": {
                 **visible(finished=True), **{name: evidence[name] for name in EXPORT_TOOLS if name in evidence}}}
         except InterruptedError:
