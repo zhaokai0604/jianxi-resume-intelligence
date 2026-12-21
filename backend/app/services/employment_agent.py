@@ -21,7 +21,7 @@ from app.models.employment_agent import EmploymentConversation, EmploymentSkill,
 from app.models.entities import AnalysisRecord, JobProfile, User
 from app.services.ai_http import get_ai_session
 from app.services.employment_coaching import coaching_reply, update_coaching_facts
-from app.services.employment_documents import safe_text
+from app.services.employment_documents import conversation_documents, safe_text
 from app.services.employment_memory import memory_enabled, memory_proposal, recall_memory
 from app.services.employment_model import MODEL_SKILL, ModelUnavailable, run_model, tool_for_display, tool_for_model
 from app.services.employment_office import EXPORT_TOOLS, SlideData, WorksheetData, office_text, prepare_sheets, prepare_slides
@@ -371,9 +371,15 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
 
     @server.tool()
     def read_document() -> dict:
-        """读取会话附件：Word、PDF、TXT、Markdown、Excel、CSV 或 PPT。普通附件和已关联的简历独立。"""
-        document = context.get("document")
-        return {"status": "ok", **document} if document else {"status": "missing_document"}
+        """读取对话中最近关联的公开或脱敏附件，包括 Word、PDF、文本、Excel 和 PPT。普通附件与关联简历独立。"""
+        documents = conversation_documents(context)
+        if not documents:
+            return {"status": "missing_document"}
+        if len(documents) == 1:
+            return {"status": "ok", **documents[0]}
+        return {"status": "ok", "filenames": [item["filename"] for item in documents],
+                "truncated": any(item["truncated"] for item in documents),
+                "text": "\n\n".join(f"【{safe_text(item['filename'])}】\n{item['text']}" for item in documents)}
 
     @server.tool()
     async def search_public_web(topic: str) -> dict:
@@ -620,7 +626,7 @@ def finish_reassessment(turn_id, attempt, context, user_id, org_id):
         answer += f"\n\n下降最多的是{strongest_drop['name']}，对总分影响 {strongest_drop['contribution']:.2f} 分。"
     persist_turn(turn_id, attempt, {
         "status": "complete", "answer": answer, "evidence": {"reassessment": report},
-        "context": {**{key: context[key] for key in ("document",) if key in context},
+        "context": {**{key: context[key] for key in ("document", "documents") if key in context},
                     "record_id": report["after_id"], "compare_record_id": report["before_id"], "position": report["position"]},
     })
 

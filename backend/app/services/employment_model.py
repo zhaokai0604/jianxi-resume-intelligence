@@ -11,21 +11,21 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from app.core.env import is_production_like
 from app.services.ai_http import get_ai_session
-from app.services.employment_documents import safe_text
+from app.services.employment_documents import conversation_documents, safe_text
 from app.services.employment_office import EXPORT_TOOLS
 from app.services.runtime_config import get_ai_runtime_config
 
-MODEL_SKILL = {"slug": "employment-agent", "name": "就业助手", "version": 1}
+MODEL_SKILL = {"slug": "employment-agent", "name": "小智", "version": 1}
 MODEL_URL = re.compile(
     r"https://(?:dashscope\.aliyuncs\.com|[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com)/compatible-mode/v1/chat/completions"
 )
-SYSTEM = """你是职途智诊，帮助职业院校学生完成就业任务。理解当前请求与同一对话历史，按需要自主使用工具；
+SYSTEM = """你叫小智，是职途智诊的就业助手，帮助职业院校学生完成就业任务。理解当前请求与同一对话历史，按需要自主使用工具；
 能直接回答时直接回答，缺关键信息时追问。Skill 是可选任务指南，可用 use_skill 读取，简单问题无需读取。
 先识别用户要求交付的所有事项。每次收到工具结果后，检查还有哪些事项未执行。只要有可用工具，就继续调用；
 例如用户同时要求读文档、联网核实、对照简历和导出，应在实际完成这些事项或收到对应工具错误后才写最终答复。
 一个公开搜索工具返回有效来源后，优先使用已得到的来源推进下一步。只在用户要求多个来源或资料不足时扩大搜索。
 会话资料状态由服务端核验。has_resume=true 表示已关联一份独立的简历记录，可用 read_diagnosis 读取；
-has_document 表示另一份普通文档，两者可以同时存在。未调用 read_diagnosis 前不要自行判断简历缺失。
+documents 列出当前对话中的普通附件，可以和已关联的简历同时存在。未调用 read_diagnosis 前不要自行判断简历缺失。
 要读已附招聘或其他文档，用 read_document。查岗位时可以先查岗位库，库不足或用户明确要求联网时查公开网页；
 如果搜索失败，据实说明。网址和出处只引用工具实际返回的来源，区分岗位要求、公开参考与学生证据。
 诊断用 read_diagnosis；两个已关联版本的同口径复评用 compare_versions。
@@ -98,7 +98,8 @@ async def run_model(server, history, message, context, skills, evidence, progres
     messages = [{"role": "system", "content": SYSTEM + "\n本地会话的可用资料状态与技能目录：" + json.dumps(
                     {"position": context.get("position") or "", "region": context.get("region") or "",
                      "has_resume": bool(context.get("record_id")), "has_revision": bool(context.get("compare_record_id")),
-                     "has_document": bool(context.get("document")), "preferred_skill": context.get("preferred_skill"),
+                     "documents": [safe_text(item["filename"]) for item in conversation_documents(context)],
+                     "preferred_skill": context.get("preferred_skill"),
                      "skills": catalog}, ensure_ascii=False)}]
     messages.extend(history)
     if prior_review:

@@ -13,6 +13,7 @@ from docx import Document
 from app.services.report import _new_docx
 
 DOCUMENT_LIMIT = 3 * 1024 * 1024
+DOCUMENT_COUNT = 3
 PRIVATE_PATTERN = re.compile(
     r"[\w.%-]+@[\w.-]+\.[a-zA-Z]{2,}|(?<!\d)(?:1[3-9]\d[ -]?\d{4}[ -]?\d{4}|\d{17}[0-9Xx])(?!\d)"
     r"|(?:姓名|身份证号|住址|联系方式)[：:]\s*[^\n，。；、]{1,80}"
@@ -21,6 +22,12 @@ PRIVATE_PATTERN = re.compile(
 
 def safe_text(text):
     return PRIVATE_PATTERN.sub("[已去除个人信息]", str(text))
+
+
+def conversation_documents(context):
+    if "documents" in context:
+        return context["documents"]
+    return [context["document"]] if context.get("document") else []
 
 
 def read_attachment(filename, encoded):

@@ -1,7 +1,7 @@
 <script setup>
 import {
   ArrowRight, ArrowUp, BriefcaseBusiness, FileText, GraduationCap, LayoutGrid, Menu,
-  Brain, MessageSquare, MoreHorizontal, Paperclip, Plus, Search, Settings, Sparkles, UserRound, Wrench, X,
+  Brain, MessageSquare, MoreHorizontal, Paperclip, Plus, Search, Settings, Sparkles, Upload, UserRound, Wrench, X,
 } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -20,8 +20,9 @@ const route = useRoute()
 const conversations = ref([])
 const current = ref(null)
 const draft = ref('')
-const documentFile = ref(null)
+const documentFiles = ref([])
 const documentConfirmed = ref(false)
+const dragDepth = ref(0)
 const position = ref('')
 const region = ref('')
 const recordId = ref(null)
@@ -98,6 +99,16 @@ const filteredConversations = computed(() => {
 const activeResume = computed(() => resumes.value.find((record) => record.id === recordId.value))
 const enabledSkills = computed(() => skills.value.filter((skill) => skill.enabled))
 const latest = computed(() => current.value?.turns.at(-1))
+const attachedNames = computed(() => {
+  const context = latest.value?.context
+  return context?.document_names ?? (context?.document_name ? [context.document_name] : [])
+})
+const canSend = computed(() =>
+  Boolean(draft.value.trim() || documentFiles.value.length) &&
+  (!documentFiles.value.length || documentConfirmed.value) &&
+  !busy.value && !uploadBusy.value && !threadLoading.value && !threadLoadError.value &&
+  latest.value?.status !== 'pending',
+)
 const emptySkill = () => ({ slug: '', name: '', description: '', instructions: '', keywords: [], tools: [], enabled: true })
 const skillForm = ref(emptySkill())
 let requestGeneration = 0
@@ -105,7 +116,9 @@ let profileGeneration = 0
 let pendingStarter
 let pollTimer
 let submittedPosition
+let creatingForSend = false
 const mobileLayout = window.matchMedia('(max-width: 760px)')
+const documentExtensions = '.docx,.pdf,.txt,.md,.xlsx,.csv,.pptx'
 
 function closeHistory(restoreFocus = false) {
   historyOpen.value = false
@@ -358,9 +371,9 @@ function requestId() {
 let attemptPayload
 let attemptConversation
 async function send() {
-  const text = draft.value.trim()
-  if (!text || (documentFile.value && !documentConfirmed.value) || busy.value || uploadBusy.value ||
-      threadLoading.value || threadLoadError.value || latest.value?.status === 'pending') return
+  if (!canSend.value) return
+  const text = draft.value.trim() || '请阅读附件，简要说明主要内容和可以继续处理的事项。'
+  const startingGeneration = requestGeneration
   busy.value = true
   notice.value = ''
   const context = {
@@ -368,8 +381,18 @@ async function send() {
     compare_record_id: compareId.value, skill: selectedSkill.value || null,
   }
   try {
-    if (documentFile.value) context.attachment = await employmentApi.document(documentFile.value)
-    const id = Number(route.params.conversationId) || await createConversation()
+    if (documentFiles.value.length) context.attachments = await Promise.all(documentFiles.value.map(employmentApi.document))
+    if (startingGeneration !== requestGeneration) return
+    let id = Number(route.params.conversationId)
+    if (!id) {
+      creatingForSend = true
+      try {
+        id = await createConversation()
+      } finally {
+        creatingForSend = false
+      }
+    }
+    if (Number(route.params.conversationId) !== id) return
     const generation = requestGeneration
     if (attemptConversation !== id || JSON.stringify(attemptPayload?.context) !== JSON.stringify(context)) {
       attemptPayload = { context, key: requestId() }
@@ -380,7 +403,7 @@ async function send() {
     attemptPayload = null
     if (generation !== requestGeneration) return
     draft.value = ''
-    documentFile.value = null
+    documentFiles.value = []
     documentConfirmed.value = false
     await Promise.all([refreshThread(id, generation), refreshSidebar()])
   } catch (error) {
@@ -391,14 +414,60 @@ async function send() {
 }
 
 function chooseDocument(event) {
-  const file = event.target.files?.[0]
+  addDocuments(event.target.files)
   event.target.value = ''
-  if (!file) return
-  if (file.size > 3 * 1024 * 1024) {
-    showError(new Error('文档须在 3 MB 以内。'))
+}
+
+function addDocuments(files) {
+  if (!files?.length || busy.value || threadLoading.value) return
+  const next = new Map(documentFiles.value.map((file) => [file.name, file]))
+  for (const file of files) {
+    if (!documentExtensions.split(',').some((extension) => file.name.toLowerCase().endsWith(extension))) {
+      showError(new Error('支持 Word、PDF、TXT、Markdown、Excel、CSV 和 PowerPoint。'))
+      return
+    }
+    if (!file.size) {
+      showError(new Error('附件为空，请选择有内容的文件。'))
+      return
+    }
+    next.set(file.name, file)
+  }
+  if (next.size > 3 || [...next.values()].reduce((sum, file) => sum + file.size, 0) > 3 * 1024 * 1024) {
+    showError(new Error('每次最多添加 3 份附件，合计不超过 3 MB。'))
     return
   }
-  documentFile.value = file
+  notice.value = ''
+  documentFiles.value = [...next.values()]
+  documentConfirmed.value = false
+}
+
+function isFileDrag(event) {
+  return Array.from(event.dataTransfer?.types || []).includes('Files')
+}
+
+function guardFileDrop(event) {
+  if (isFileDrag(event)) event.preventDefault()
+}
+
+function enterDropZone(event) {
+  if (!isFileDrag(event)) return
+  event.preventDefault()
+  dragDepth.value += 1
+}
+
+function leaveDropZone() {
+  dragDepth.value = Math.max(0, dragDepth.value - 1)
+}
+
+function dropDocuments(event) {
+  if (!isFileDrag(event)) return
+  event.preventDefault()
+  dragDepth.value = 0
+  addDocuments(event.dataTransfer.files)
+}
+
+function removeDocument(name) {
+  documentFiles.value = documentFiles.value.filter((file) => file.name !== name)
   documentConfirmed.value = false
 }
 
@@ -513,9 +582,10 @@ function sources(turn) {
 }
 
 watch([accountId, () => route.params.conversationId], () => {
-  if (!busy.value) {
+  dragDepth.value = 0
+  if (!creatingForSend || !accountId.value) {
     draft.value = ''
-    documentFile.value = null
+    documentFiles.value = []
     documentConfirmed.value = false
   }
   closeHistory()
@@ -543,12 +613,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="employment-workbench" :class="{ 'history-open': historyOpen }" @keydown.esc="historyOpen && closeHistory(true)">
+  <div class="employment-workbench" :class="{ 'history-open': historyOpen }"
+    @keydown.esc="historyOpen && closeHistory(true)" @dragover="guardFileDrop" @drop="guardFileDrop">
     <button v-if="historyOpen" type="button" class="history-backdrop" aria-label="关闭历史面板" @click="closeHistory(true)" />
     <aside id="employment-history" class="conversation-list" aria-label="对话历史">
       <RouterLink class="employment-brand" :to="{ name: 'employment' }">
         <img :src="brandLogo" alt="" width="36" height="36" />
-        <span><strong>职途智诊</strong><small>就业指导工作台</small></span>
+          <span><strong>职途智诊</strong><small>就业智能体</small></span>
       </RouterLink>
       <button ref="historyCloseButton" class="history-close" type="button" aria-label="关闭对话历史" @click="closeHistory(true)"><X :size="20" /></button>
       <button type="button" class="new-thread" :disabled="busy"
@@ -590,7 +661,11 @@ onBeforeUnmount(() => {
             aria-controls="employment-history" :aria-expanded="historyOpen" @click="openHistory">
             <Menu :size="20" />
           </button>
-          <h1>就业指导</h1><span v-if="current && current.turns.length">{{ current.title }}</span>
+          <div class="assistant-heading">
+            <span class="assistant-symbol"><Sparkles :size="17" aria-hidden="true" /></span>
+            <div><h1>小智</h1><small>就业助手</small></div>
+          </div>
+          <span v-if="current && current.turns.length">{{ current.title }}</span>
         </div>
         <button type="button" class="employment-button platform-tools" aria-haspopup="dialog" @click="toolsDialog.showModal()">
           <LayoutGrid :size="16" />平台工具
@@ -790,8 +865,8 @@ onBeforeUnmount(() => {
         </div>
         <div v-else-if="!current?.turns.length" class="employment-welcome">
           <div class="welcome-icon"><Sparkles :size="25" stroke-width="1.8" /></div>
-          <h2>{{ platform.auth.authenticated ? '今天想解决哪个求职问题？' : '从一个求职问题开始' }}</h2>
-          <p>问岗位要求、诊断简历，或者为下一场面试做准备。</p>
+          <h2>你好，我是小智</h2>
+          <p>查岗位、改简历、练面试，也可以把材料交给我整理。</p>
           <div class="starter-grid">
             <button v-for="example in starters" :key="example.label" type="button"
               :aria-label="example.label" @click="startWith(example.prompt, example.needsResume)">
@@ -807,7 +882,9 @@ onBeforeUnmount(() => {
           <article v-for="turn in current?.turns || []" :key="turn.id" class="employment-turn">
             <p class="employment-user">{{ turn.text }}</p>
             <section class="employment-answer">
-              <div class="answer-author"><Sparkles :size="16" /><strong>{{ turn.skill.name || '就业指导' }}</strong></div>
+              <div class="answer-author"><span class="assistant-symbol"><Sparkles :size="16" aria-hidden="true" /></span>
+                <strong>小智</strong><small v-if="turn.skill.slug !== 'employment-agent' && turn.skill.name">{{ turn.skill.name }}</small>
+              </div>
               <p v-if="turn.answer">{{ turn.answer }}</p>
               <div v-for="proposed in (turn.memory_proposal ? [turn.memory_proposal] : turn.memory_proposals || [])"
                 :key="proposed.kind" class="memory-card">
@@ -822,7 +899,7 @@ onBeforeUnmount(() => {
               </details>
               <p v-if="turn.status === 'pending'" role="status">{{
                 turn.skill.slug === 'reassessment' ? '正在按原岗位重新比较两个版本…' :
-                  turn.skill.slug === 'employment-agent' ? '千问正在处理，可展开查看已执行的工具。' :
+                  turn.skill.slug === 'employment-agent' ? '小智正在处理…' :
                   turn.answer ? '正在补充指导建议…' : '正在调用就业工具…'
               }}</p>
               <template v-else-if="turn.status !== 'complete'">
@@ -854,7 +931,12 @@ onBeforeUnmount(() => {
         </div>
       </section>
       <div v-if="platform.auth.authenticated && !threadLoadError" class="composer-region">
-        <form class="employment-compose" @submit.prevent="send">
+        <form class="employment-compose" :class="{ 'is-drop-target': dragDepth > 0 }" @submit.prevent="send"
+          @dragenter="enterDropZone" @dragover="guardFileDrop" @dragleave="leaveDropZone" @drop="dropDocuments">
+          <div v-if="dragDepth > 0" class="composer-drop-cover" aria-hidden="true">
+            <Upload :size="23" /><strong>松开以添加附件</strong>
+            <span>最多 3 份，合计不超过 3 MB</span>
+          </div>
           <div v-if="showContext" class="employment-context">
             <label>目标岗位<input v-model.trim="position" maxlength="60" placeholder="填写任意岗位" /></label>
             <label>地区<input v-model.trim="region" maxlength="30" placeholder="可选" /></label>
@@ -865,37 +947,47 @@ onBeforeUnmount(() => {
               <option v-for="record in resumes.filter((item) => item.id !== recordId)" :key="record.id" :value="record.id">{{ record.filename || '简历 ' + record.id }}</option>
             </select></label>
           </div>
-          <textarea ref="composer" v-model="draft" aria-label="求职问题" placeholder="例如，我想投设备维修，简历怎么改？"
+          <textarea ref="composer" v-model="draft" aria-label="求职问题" placeholder="给小智发消息，或把文件拖到这里"
             rows="2" maxlength="4000" @keydown.enter="sendShortcut" />
+          <div v-if="documentFiles.length" class="document-consent">
+            <ul class="document-list" aria-label="待发送附件">
+              <li v-for="file in documentFiles" :key="file.name" :title="file.name">
+                <FileText :size="15" aria-hidden="true" /><span>{{ file.name }}</span>
+                <button type="button" class="document-remove" :aria-label="'移除附件 ' + file.name" :disabled="busy"
+                  @click="removeDocument(file.name)"><X :size="15" /></button>
+              </li>
+            </ul>
+            <label><input v-model="documentConfirmed" type="checkbox" :disabled="busy" />确认附件已公开或脱敏，同意将提取文本交给小智处理</label>
+          </div>
           <div class="compose-actions">
-            <label class="employment-button upload-button" :class="{ 'is-loading': uploadBusy }">
-              <Paperclip :size="16" />{{ uploadBusy ? '分析中…' : '上传简历' }}
-              <input type="file" aria-label="上传简历" accept=".docx,.pdf" :disabled="uploadBusy" @change="upload" />
-            </label>
-            <label class="employment-button upload-button">
-              <FileText :size="16" />附加文档
-              <input type="file" aria-label="附加文档" accept=".docx,.pdf,.txt,.md,.xlsx,.csv,.pptx" :disabled="busy" @change="chooseDocument" />
-            </label>
-            <button v-if="recordId" type="button" class="employment-button context-button"
-              :disabled="busy || uploadBusy || threadLoading || latest?.status === 'pending'"
-              @click="openReassessment">上传新版复评</button>
-            <label class="skill-picker"><Sparkles :size="15" aria-hidden="true" />
-              <select v-model="selectedSkill" aria-label="选择 Skill"><option value="">自动选技能</option>
-                <option v-for="skill in enabledSkills" :key="skill.slug" :value="skill.slug">{{ skill.name }}</option>
-              </select>
-            </label>
-            <button type="button" class="employment-button context-button" :aria-expanded="showContext"
-              @click="showContext = !showContext">{{ recordId ? '已关联简历' : '岗位与简历' }}</button>
+            <div class="compose-controls">
+              <label class="employment-button upload-button" title="可点击选择，也可拖到输入框">
+                <Paperclip :size="16" />添加附件
+                <input type="file" aria-label="附加文档" :accept="documentExtensions" :disabled="busy || threadLoading"
+                  multiple @change="chooseDocument" />
+              </label>
+              <label class="employment-button upload-button" :class="{ 'is-loading': uploadBusy }" title="在本地诊断简历并关联">
+                <FileText :size="16" />{{ uploadBusy ? '分析中…' : '上传简历' }}
+                <input type="file" aria-label="上传简历" accept=".docx,.pdf" :disabled="uploadBusy" @change="upload" />
+              </label>
+              <button v-if="recordId" type="button" class="employment-button context-button"
+                :disabled="busy || uploadBusy || threadLoading || latest?.status === 'pending'"
+                @click="openReassessment">上传新版复评</button>
+              <label class="skill-picker"><Sparkles :size="15" aria-hidden="true" />
+                <select v-model="selectedSkill" aria-label="选择 Skill"><option value="">自动选技能</option>
+                  <option v-for="skill in enabledSkills" :key="skill.slug" :value="skill.slug">{{ skill.name }}</option>
+                </select>
+              </label>
+              <button type="button" class="employment-button context-button" :aria-expanded="showContext"
+                @click="showContext = !showContext">{{ recordId ? '已关联简历' : '岗位与简历' }}</button>
+            </div>
             <button class="employment-primary send-button" type="submit" title="发送（Ctrl / ⌘ + Enter）"
-              :disabled="!draft.trim() || (documentFile && !documentConfirmed) || busy || uploadBusy || threadLoading || latest?.status === 'pending'"><ArrowUp :size="18" />发送</button>
+              :disabled="!canSend"><ArrowUp :size="18" />发送</button>
           </div>
-          <div v-if="documentFile" class="document-consent">
-            <span>{{ documentFile.name }}</span>
-            <label><input v-model="documentConfirmed" type="checkbox" />确认文档已公开或脱敏，同意将提取文本交给千问处理</label>
-            <button type="button" class="employment-button" @click="documentFile = null; documentConfirmed = false">移除附件</button>
-          </div>
-          <small v-if="!documentFile && latest?.context?.document_name" class="document-context">本对话文档 · {{ latest.context.document_name }}</small>
-          <div v-if="activeResume || position" class="composer-context" aria-label="当前对话依据">
+          <div v-if="activeResume || position || attachedNames.length" class="composer-context" aria-label="当前对话依据">
+            <span v-for="name in attachedNames" :key="name" class="document-chip" :title="name">
+              <Paperclip :size="13" aria-hidden="true" /><span>{{ name }}</span>
+            </span>
             <span v-if="activeResume" :title="activeResume.filename"><FileText :size="13" />{{ activeResume.filename }}</span>
             <span v-if="position"><BriefcaseBusiness :size="13" />{{ position }}</span>
           </div>
@@ -903,7 +995,8 @@ onBeforeUnmount(() => {
       </div>
       <footer class="employment-footer" aria-label="备案信息">
         <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">陕ICP备2026002284号-3</a>
-        <span><img :src="beianBadge" alt="" width="12" height="12" />陕公网安备61012402000330号</span>
+        <span class="filing-divider" aria-hidden="true"></span>
+        <span class="public-filing"><img :src="beianBadge" alt="" />陕公网安备61012402000330号</span>
       </footer>
     </main>
   </div>
@@ -915,6 +1008,7 @@ onBeforeUnmount(() => {
   --muted: #52677c;
   --accent: var(--primary);
   --line: #dbe5ef;
+  --chat-width: 820px;
   display: grid;
   grid-template-columns: 242px minmax(0, 1fr);
   height: 100dvh;
@@ -986,10 +1080,13 @@ onBeforeUnmount(() => {
 .employment-account { width: 100%; border: 1px solid var(--line); background: #f8fbff; text-align: left; }
 .history-toggle, .history-close, .history-backdrop { display: none; }
 
-.employment-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: #fbfdff; }
-.employment-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px clamp(14px, 3vw, 34px); border-bottom: 1px solid #e4ecf4; background: #fff; }
+.employment-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: #fcfdff; }
+.employment-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px clamp(14px, 3vw, 34px); border-bottom: 1px solid #e4ecf4; background: #fff; }
 .employment-header-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
-.employment-header h1 { font-size: 17px; white-space: nowrap; margin: 0; }
+.assistant-heading { display: flex; align-items: center; gap: 9px; flex-shrink: 0; }
+.assistant-heading h1 { font-size: 17px; line-height: 1.25; margin: 0; }
+.assistant-heading small { display: block; color: var(--muted); font-size: 11px; }
+.assistant-symbol { display: grid; place-items: center; flex: 0 0 34px; width: 34px; height: 34px; color: #215c9b; background: #eaf3ff; border: 1px solid #dceafa; border-radius: 10px; }
 .employment-header-title > span { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-left: 1px solid var(--line); padding-left: 11px; }
 .employment-button { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; color: #304963; background: #fff; font-size: 13px; text-decoration: none; }
 .employment-button:hover, .employment-account:hover { background: #edf4fb; }
@@ -998,11 +1095,11 @@ onBeforeUnmount(() => {
 .employment-notice button { padding: 2px; border: 0; background: transparent; color: inherit; }
 
 .employment-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 14px clamp(16px, 5vw, 64px); }
-.employment-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100%; padding: clamp(20px, 6vh, 68px) 0 14px; gap: 13px; text-align: center; }
+.employment-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100%; padding: clamp(20px, 6vh, 68px) 0 14px; gap: 13px; text-align: center; background: radial-gradient(ellipse at 50% 38%, #edf5ff 0%, transparent 57%); }
 .welcome-icon { display: grid; place-items: center; width: 56px; height: 56px; border: 1px solid #dce8f6; border-radius: 17px; color: var(--accent); background: #e9f2ff; box-shadow: 0 6px 16px #194f8212; }
 .employment-welcome h2 { margin: 2px 0 0; font-size: clamp(21px, 4vw, 34px); line-height: 1.28; font-weight: 750; letter-spacing: -.02em; }
 .employment-welcome p { margin: 0; color: var(--muted); }
-.starter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; width: min(100%, 742px); margin: 10px 0 5px; }
+.starter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; width: min(100%, 720px); margin: 10px 0 5px; }
 .starter-grid button { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 74px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 13px; background: #fff; color: #233e59; text-align: left; box-shadow: 0 2px 4px #15314e06; transition: border-color 150ms, background 150ms, box-shadow 150ms; }
 .starter-grid button:hover { background: #f3f8ff; border-color: #a4c1e1; box-shadow: 0 5px 14px #194f8216; }
 .starter-icon { display: grid; place-items: center; width: 35px; height: 35px; flex-shrink: 0; border-radius: 10px; color: var(--accent); background: #eaf3ff; }
@@ -1015,41 +1112,62 @@ onBeforeUnmount(() => {
 .loading-mark { width: 22px; height: 22px; border: 2px solid #c9dbee; border-right-color: var(--accent); border-radius: 50%; animation: employment-spin 800ms linear infinite; }
 @keyframes employment-spin { to { transform: rotate(1turn); } }
 @media (prefers-reduced-motion: reduce) { .loading-mark { animation: none; } }
-.message-column { width: min(100%, 785px); margin: 10px auto; }
+.message-column { width: min(100%, var(--chat-width)); margin: 10px auto; }
 .employment-turn { margin-bottom: 28px; }
 .employment-user { width: fit-content; max-width: 86%; margin: 0 0 15px auto; background: #e9f2ff; border: 1px solid #dce9fb; padding: 9px 13px; border-radius: 14px 14px 4px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .employment-answer { overflow-wrap: anywhere; }
 .answer-author { display: flex; align-items: center; gap: 7px; color: #245288; }
+.answer-author .assistant-symbol { width: 28px; height: 28px; flex-basis: 28px; border-radius: 8px; }
+.answer-author small { color: var(--muted); }
 .employment-answer p { white-space: pre-wrap; line-height: 1.65; margin: 7px 0 12px; }
 .employment-answer a { color: #1c5297; }
 .employment-answer details { width: fit-content; max-width: 100%; margin: 9px 0; padding: 6px 10px; border-radius: 7px; background: #f0f5fa; }
 .employment-answer ul { padding-left: 20px; }
 
-.composer-region { flex-shrink: 0; padding: 7px clamp(12px, 4vw, 52px) 5px; }
-.employment-compose { width: min(100%, 800px); margin: 0 auto; padding: 10px 12px; border: 1px solid #c8d7e9; border-radius: 17px; background: #fff; box-shadow: 0 8px 24px #173c6c12; }
-.employment-compose:focus-within { border-color: #7da6d8; }
-.employment-compose > textarea { display: block; width: 100%; min-height: 52px; margin: 4px 0 8px; padding: 3px 4px; border: 0; resize: vertical; max-height: 22vh; background: transparent; color: var(--ink); }
+.composer-region { flex-shrink: 0; padding: 8px clamp(16px, 5vw, 64px) 4px; }
+.employment-compose { position: relative; width: min(100%, var(--chat-width)); margin: 0 auto; padding: 10px 12px; border: 1px solid #c8d7e9; border-radius: 18px; background: #fff; box-shadow: 0 8px 24px #173c6c12; }
+.employment-compose:focus-within { border-color: #80a8d8; box-shadow: 0 8px 24px #173c6c14, 0 0 0 2px #eaf2ff; }
+.employment-compose > textarea { display: block; width: 100%; min-height: 56px; margin: 0 0 8px; padding: 7px 6px; border: 0; outline: none; resize: vertical; max-height: 22vh; background: transparent; color: var(--ink); }
+.employment-compose > textarea::placeholder { color: #60748a; }
+.employment-compose.is-drop-target { border-color: var(--accent); }
+.composer-drop-cover { position: absolute; z-index: 2; inset: 4px; display: grid; place-content: center; justify-items: center; gap: 3px; border: 2px dashed #7aa8df; border-radius: 14px; background: #eef6ff; color: #1b538e; pointer-events: none; }
+.composer-drop-cover span { font-size: 12px; color: var(--muted); }
 .compose-actions, .employment-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.compose-actions { flex-wrap: nowrap; align-items: flex-end; justify-content: space-between; }
+.compose-controls { display: flex; min-width: 0; align-items: center; flex-wrap: wrap; gap: 6px; }
+.compose-controls > .employment-button, .skill-picker { white-space: nowrap; }
 .employment-context, .skill-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .employment-context { padding: 4px 0 9px; border-bottom: 1px solid var(--line); }
 .employment-context label, .skill-form label:not(.inline-field) { display: grid; min-width: 0; gap: 3px; font-size: 13px; }
 .employment-context input, .employment-context select, .skill-form input:not([type='checkbox']), .skill-form textarea, .skill-import textarea { border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: #fff; color: var(--ink); min-width: 0; }
 .skill-picker { display: inline-flex; align-items: center; gap: 4px; min-width: 0; min-height: 34px; padding-left: 7px; border: 1px solid var(--line); border-radius: 8px; color: #304963; }
 .skill-picker select { min-width: 0; max-width: 122px; border: 0; padding: 5px 3px; background: transparent; color: inherit; font-size: 13px; }
-.send-button { min-height: 34px; margin-left: auto; }
+.send-button { min-height: 37px; flex-shrink: 0; margin-left: auto; }
 .upload-button { position: relative; overflow: hidden; cursor: pointer; }
 .upload-button input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
 .upload-button:focus-within { outline: 2px solid var(--accent); }
 .is-loading, button:disabled { opacity: .55; cursor: not-allowed; }
 .composer-context { display: flex; flex-wrap: wrap; gap: 5px 8px; padding-top: 6px; }
-.document-consent { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 8px; background: #f3f7fc; border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
-.document-consent label { display: inline-flex; align-items: center; gap: 6px; }
-.document-consent input { width: auto; margin: 0; }
-.document-context { color: var(--muted); overflow-wrap: anywhere; }
+.document-consent { display: grid; gap: 7px; margin-bottom: 9px; padding: 7px 9px; background: #f3f7fc; border-radius: 9px; font-size: 12px; overflow-wrap: anywhere; }
+.document-consent label { display: inline-flex; align-items: flex-start; gap: 6px; color: var(--muted); }
+.document-consent input { width: auto; flex: 0 0 auto; margin: 2px 0 0; }
+.document-list { display: flex; flex-wrap: wrap; gap: 5px; padding: 0; margin: 0; list-style: none; }
+.document-list li { display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; padding: 3px 3px 3px 7px; color: #244d75; background: #fff; border: 1px solid var(--line); border-radius: 6px; }
+.document-list li > span { min-width: 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.document-list svg { flex-shrink: 0; }
+.document-remove { display: grid; place-items: center; flex: 0 0 23px; width: 23px; height: 23px; padding: 0; border: 0; border-radius: 5px; color: inherit; background: transparent; }
+.document-remove:hover { background: #eaf2fc; }
 .composer-context span { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; overflow-wrap: anywhere; background: #f0f5fb; border-radius: 5px; padding: 2px 6px; color: #405879; font-size: 12px; }
-.employment-footer { display: flex; justify-content: center; flex-wrap: wrap; gap: 3px 11px; padding: 4px 7px 7px; font-size: 10px; color: #5b6d81; }
-.employment-footer a { color: inherit; }
-.employment-footer span { display: inline-flex; align-items: center; gap: 3px; }
+.composer-context .document-chip { min-width: 0; max-width: min(100%, 210px); }
+.document-chip svg { flex-shrink: 0; }
+.document-chip > span { display: block; min-width: 0; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.employment-footer { display: flex; flex-shrink: 0; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px 10px; margin: 0 auto; padding: 7px 10px max(9px, env(safe-area-inset-bottom)); font-size: 11px; line-height: 1.4; color: #535f70; }
+.employment-footer a, .public-filing { display: inline-flex; align-items: center; min-height: 18px; white-space: nowrap; }
+.employment-footer a { color: inherit; text-decoration: none; }
+.employment-footer a:hover { text-decoration: underline; }
+.public-filing { gap: 5px; }
+.public-filing img { display: block; width: 13px; height: 13px; flex-shrink: 0; object-fit: contain; }
+.filing-divider { width: 1px; height: 10px; background: #cbd7e6; }
 
 .employment-dialog { width: min(92vw, 640px); max-height: min(88dvh, 670px); padding: 0; overflow: auto; border: 1px solid var(--line); border-radius: 15px; background: #fff; color: var(--ink); box-shadow: 0 24px 64px #172b4652; }
 .employment-dialog::backdrop { background: #182e4c66; }
@@ -1134,7 +1252,7 @@ onBeforeUnmount(() => {
   .starter-arrow { display: none; }
   .composer-region { padding-inline: 8px; }
   .employment-compose { padding: 6px; }
-  .compose-actions { gap: 4px; }
+  .compose-actions, .compose-controls { gap: 4px; }
   .compose-actions .employment-button, .skill-picker select { font-size: 12px; padding-inline: 5px; }
   .skill-picker { padding-left: 4px; }
   .send-button { font-size: 12px; padding-inline: 6px; }
@@ -1142,5 +1260,7 @@ onBeforeUnmount(() => {
 @media (max-width: 480px) { .tools-groups { grid-template-columns: 1fr; } }
 @media (max-width: 370px) {
   .skill-picker > svg, .send-button > svg { display: none; }
+  .employment-footer { gap: 4px 7px; font-size: 10px; padding-inline: 4px; }
+  .filing-divider { display: none; }
 }
 </style>

@@ -136,6 +136,48 @@ def test_model_delivers_editable_office_files_with_page_source(client, monkeypat
     assert client.get(f"{base}/pptx").status_code == 401
 
 
+def test_model_reads_multiple_attachments_across_turns(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+    observed = []
+
+    def completion(config, messages, tools):
+        if messages[-1]["role"] == "tool":
+            observed.append(loads(messages[-1]["content"], {}))
+            return {"content": "完成读取"}
+        return {"tool_calls": [{"id": "call_document", "type": "function",
+                               "function": {"name": "read_document", "arguments": "{}"}}]}
+
+    monkeypatch.setattr(employment_model, "model_completion", completion)
+    path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
+
+    def attach(name, content):
+        return {"filename": name, "content_base64": base64.b64encode(content.encode()).decode(),
+                "confirmed_public_or_deidentified": True}
+
+    def ask(**fields):
+        response = client.post(f"{path}/turns", json={"request_key": str(uuid4()), "text": "整理这些材料", **fields})
+        assert response.status_code == 202
+        turn = client.get(path).json()["turns"][-1]
+        assert turn["status"] == "complete", turn
+        assert turn["skill"]["name"] == "小智"
+        assert "documents" not in turn["context"]
+        assert "text" not in turn["evidence"]["read_document"]
+        return turn["context"]["document_names"]
+
+    assert ask(attachments=[attach("计划.txt", "下午检查标签"), attach("清单.csv", "库存,12")]) == ["计划.txt", "清单.csv"]
+    assert ask() == ["计划.txt", "清单.csv"]
+    assert "下午检查标签" in observed[-1]["text"] and "库存 | 12" in observed[-1]["text"]
+    assert ask(attachments=[attach("清单.csv", "库存,18"), attach("行动.md", "安排下周演示")]) == [
+        "计划.txt", "清单.csv", "行动.md"]
+    assert "库存 | 18" in observed[-1]["text"] and "库存 | 12" not in observed[-1]["text"]
+    assert ask(attachments=[attach("新材料.txt", "完善签收流程")]) == ["清单.csv", "行动.md", "新材料.txt"]
+
+
 def test_conversation_persistence_mcp_and_account_boundary(client, monkeypatch):
     login(client)
     seen = []

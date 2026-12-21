@@ -26,7 +26,7 @@ from app.models.employment_agent import (
 )
 from app.models.entities import AnalysisRecord
 from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, select_skill
-from app.services.employment_documents import read_attachment, render_word
+from app.services.employment_documents import DOCUMENT_COUNT, DOCUMENT_LIMIT, conversation_documents, read_attachment, render_word
 from app.services.employment_memory import memory_enabled, memory_payload, memory_scope, validate_memory
 from app.services.employment_model import MODEL_SKILL, model_agent_enabled
 from app.services.employment_office import ARTIFACTS, EXPORT_TOOLS, render_pptx, render_xlsx
@@ -58,6 +58,7 @@ class TurnInput(BaseModel):
     region: str | None = Field(default=None, max_length=30)
     skill: str | None = Field(default=None, max_length=64)
     attachment: TurnAttachment | None = None
+    attachments: list[TurnAttachment] = Field(default_factory=list, max_length=DOCUMENT_COUNT)
 
 
 class SkillInput(BaseModel):
@@ -143,17 +144,20 @@ def turn_payload(row, now=None):
     status = row.status
     if status == "pending" and row.updated_at < (now or utc_now()) - LEASE:
         status = "interrupted"
-    context = {key: value for key, value in row.context.items() if key not in {"document", "preferred_skill"}}
-    document = row.context.get("document")
-    if document:
-        context["document_name"] = document["filename"]
+    context = {key: value for key, value in row.context.items() if key not in {"document", "documents", "preferred_skill"}}
+    names = [item["filename"] for item in conversation_documents(row.context)]
+    if names:
+        context.update(document_name=names[-1], document_names=names)
     evidence = {key: value for key, value in row.evidence.items() if not key.startswith("memory_") and key != "reassessment"}
     for name in EXPORT_TOOLS & evidence.keys():
         evidence[name] = {key: value for key, value in evidence[name].items() if key not in {"body", "sheets", "slides"}}
+    skill = {key: row.skill_snapshot.get(key) for key in ("slug", "name", "version")}
+    if skill["slug"] == MODEL_SKILL["slug"]:
+        skill["name"] = MODEL_SKILL["name"]
     return {
         "id": row.id, "request_key": row.request_key, "text": row.user_text,
         "answer": row.answer, "status": status, "context": context,
-        "skill": {key: row.skill_snapshot.get(key) for key in ("slug", "name", "version")},
+        "skill": skill,
         "evidence": evidence,
         "reassessment": row.evidence.get("reassessment"),
         "memory_proposal": row.evidence.get("memory_proposal"),
@@ -343,20 +347,31 @@ def create_turn(
         for value in (context.get("record_id"), context.get("compare_record_id"))
     ):
         raise HTTPException(404, "所选简历记录不存在")
+    attachments = payload.attachments or ([payload.attachment] if payload.attachment else [])
+    if payload.attachment and payload.attachments:
+        raise HTTPException(422, "请使用一种附件提交方式")
     skills = active_skills(db, actor)
     if model_agent_enabled():
         if payload.skill and not any(payload.skill == item["slug"] for item in skills):
             raise HTTPException(422, "技能已停用或不存在")
-        if payload.attachment:
+        if attachments:
             enforce_upload_rate_limit(request, actor)
+            if sum(len(item.content_base64.rstrip("=")) * 3 // 4 for item in attachments) > DOCUMENT_LIMIT:
+                raise HTTPException(422, "每次发送的附件合计须在 3 MB 以内")
             try:
-                context["document"] = read_attachment(payload.attachment.filename, payload.attachment.content_base64)
+                documents = {item["filename"]: item for item in conversation_documents(context)}
+                for attachment in attachments:
+                    document = read_attachment(attachment.filename, attachment.content_base64)
+                    documents.pop(document["filename"], None)
+                    documents[document["filename"]] = document
+                context.pop("document", None)
+                context["documents"] = list(documents.values())[-DOCUMENT_COUNT:]
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
         context["preferred_skill"] = payload.skill
         skill = MODEL_SKILL
     else:
-        if payload.attachment:
+        if attachments:
             raise HTTPException(503, "文档会话需要启用千问 Agent")
         skill = select_skill(skills, payload.skill, payload.text, context, previous)
     changed = db.execute(update(EmploymentConversation).where(
@@ -426,8 +441,8 @@ def create_reassessment(
         )
         revision.job_profile_id = base_record.job_profile_id
         context = {"record_id": base_record.id, "reassessment_id": revision.id, "position": basis["position"]}
-        if previous and previous.context.get("document"):
-            context["document"] = previous.context["document"]
+        if previous and (documents := conversation_documents(previous.context)):
+            context["documents"] = documents
         text = f"上传修订版并复评：{payload.filename}"
         if previous is None and item.title == "新对话":
             item.title = text[:42]
