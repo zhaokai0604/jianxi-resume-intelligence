@@ -2,7 +2,6 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
-  ArrowRight,
   BarChart3,
   Briefcase,
   Copy,
@@ -549,17 +548,6 @@ onBeforeUnmount(() => {
     </section>
 
     <section :ref="(el) => setSectionRef('diagnosis', el)" class="detail-tab-panel detail-section diagnosis-workspace">
-      <section class="panel diagnosis-intro-panel">
-        <div class="diagnosis-flow">
-          <span>1. 看问题</span>
-          <ArrowRight :size="14" />
-          <span>2. 查看诊断与修改建议</span>
-          <ArrowRight :size="14" />
-          <span>3. 复制或下载成稿</span>
-        </div>
-        <p class="diagnosis-intro">先核对诊断引用的证据，再逐条对照改写。请用真实经历补全【待补充】内容。</p>
-      </section>
-
       <section v-if="platform.result.structured_suggestions?.length" class="panel evidence-suggestion-panel">
         <div class="panel-heading">
           <h3>依据材料补强建议</h3>
@@ -588,26 +576,24 @@ onBeforeUnmount(() => {
         </article>
       </section>
 
-      <section v-else class="layout-two diagnosis-fallback-grid">
-        <div class="panel">
+      <section v-else-if="platform.result.diagnosis?.length || platform.result.suggestions?.length" class="layout-two diagnosis-fallback-grid">
+        <div v-if="platform.result.diagnosis?.length" class="panel">
           <div class="panel-heading">
             <h3>问题诊断</h3>
             <span class="panel-subtitle">{{ platform.result.diagnosis?.length || 0 }} 条</span>
           </div>
-          <ol v-if="platform.result.diagnosis?.length" class="numbered-list">
+          <ol class="numbered-list">
             <li v-for="item in platform.result.diagnosis" :key="item">{{ item }}</li>
           </ol>
-          <p v-else class="table-empty">暂无明显诊断项。</p>
         </div>
-        <div class="panel">
+        <div v-if="platform.result.suggestions?.length" class="panel">
           <div class="panel-heading">
             <h3>修改建议</h3>
             <span class="panel-subtitle">{{ platform.result.suggestions?.length || 0 }} 条</span>
           </div>
-          <ol v-if="platform.result.suggestions?.length" class="numbered-list">
+          <ol class="numbered-list">
             <li v-for="item in platform.result.suggestions" :key="item">{{ item }}</li>
           </ol>
-          <p v-else class="table-empty">暂无建议。</p>
         </div>
       </section>
 
@@ -649,12 +635,12 @@ onBeforeUnmount(() => {
 
         <div v-if="draftCompareItems.length" class="table-scroll">
           <h4>修改建议对照</h4>
-          <table class="rewrite-comparison-table">
+          <table class="rewrite-comparison-table" role="table">
             <thead><tr><th>修改前的语句</th><th>修改后的建议</th></tr></thead>
             <tbody>
               <tr v-for="(item, index) in draftCompareItems" :key="index">
-                <td>{{ item.original }}</td>
-                <td>
+                <td><span class="comparison-cell-label">修改前的语句</span>{{ item.original }}</td>
+                <td><span class="comparison-cell-label">修改后的建议</span>
                   <template v-if="item.change_type === 'question'"><strong>待确认：</strong>{{ item.question }}</template>
                   <template v-else>{{ item.optimized }}</template>
                 </td>

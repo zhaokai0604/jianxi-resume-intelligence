@@ -80,6 +80,11 @@ watch(
 
     <section class="app-main">
       <header v-if="showTopbar" class="workspace-topbar">
+        <div class="workspace-topbar-copy">
+          <div class="breadcrumb">{{ platform.breadcrumbLabel }}</div>
+          <h2>{{ platform.pageTitle }}</h2>
+          <p v-if="platform.pageSubtitle">{{ platform.pageSubtitle }}</p>
+        </div>
         <button
           v-if="platform.showBackButton"
           type="button"
@@ -90,11 +95,6 @@ watch(
           <ArrowLeft :size="17" />
           <span>返回</span>
         </button>
-        <div class="workspace-topbar-copy">
-          <div class="breadcrumb">{{ platform.breadcrumbLabel }}</div>
-          <h2>{{ platform.pageTitle }}</h2>
-          <p>{{ platform.pageSubtitle }}</p>
-        </div>
       </header>
 
       <section class="workspace" :class="{ 'workspace--dashboard': route.name === 'dashboard' || route.name === 'login' || route.name === 'register' }">

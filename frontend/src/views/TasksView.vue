@@ -32,7 +32,7 @@ function taskTypeLabel(task) {
           <RefreshCw :size="16" />刷新
         </button>
       </div>
-      <div class="admin-metrics">
+      <div class="admin-metrics task-metrics">
         <div><ClipboardList :size="20" /><span>全部任务</span><strong>{{ platform.taskCount }}</strong></div>
         <div><Archive :size="20" /><span>处理中</span><strong>{{ platform.taskSummary.processing || 0 }}</strong></div>
         <div><PauseCircle :size="20" /><span>已暂停</span><strong>{{ platform.taskSummary.paused || 0 }}</strong></div>
@@ -55,10 +55,10 @@ function taskTypeLabel(task) {
         </div>
       </div>
       <div class="table-wrap">
-        <table class="data-table">
+        <table class="data-table responsive-task-table" role="table">
           <thead>
             <tr>
-              <th>类型</th><th>文件</th><th>岗位</th><th>状态</th><th>进度</th><th>时间</th><th class="actions-col">操作</th>
+              <th>类型</th><th>文件</th><th>状态</th><th>岗位</th><th>进度 / 评分</th><th>时间</th><th class="actions-col">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -68,18 +68,20 @@ function taskTypeLabel(task) {
               class="clickable-row"
               @click="platform.openTask(task)"
             >
-              <td>{{ taskTypeLabel(task) }}</td>
-              <td>{{ task.filename }}</td>
-              <td>
+              <td data-label="任务类型">{{ taskTypeLabel(task) }}</td>
+              <td class="task-filename">
+                <button type="button" class="text-link" @click.stop="platform.openTask(task)">{{ task.filename }}</button>
+              </td>
+              <td class="task-status"><span :class="['mode-tag', platform.batchStatusTone(task.status)]">{{ task.status_label }}</span></td>
+              <td data-label="岗位">
                 {{ task.target_position || task.job_profile?.target_position || '-' }}
                 <div v-if="task.job_profile?.name" class="muted-cell">{{ task.job_profile.name }}</div>
               </td>
-              <td><span :class="['mode-tag', platform.batchStatusTone(task.status)]">{{ task.status_label }}</span></td>
-              <td>
+              <td data-label="进度 / 评分">
                 <span v-if="task.total_files > 1">{{ task.processed_files || 0 }}/{{ task.total_files || 0 }}</span>
                 <span v-else>{{ task.total_score ?? '-' }}</span>
               </td>
-              <td>{{ platform.formatDateTime(task.created_at) }}</td>
+              <td data-label="时间">{{ platform.formatDateTime(task.created_at) }}</td>
               <td class="actions-col" @click.stop>
                 <button
                   v-if="platform.taskCanRetry(task)"
