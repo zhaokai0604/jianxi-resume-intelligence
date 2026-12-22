@@ -26,6 +26,21 @@ def test_disguised_report_is_rejected_before_scoring(tmp_path, monkeypatch):
         run_analysis_pipeline(resume, "", "", False)
 
 
+@pytest.mark.parametrize("cover", ["校园数字技能节活动策划案", "校园数字技能节"])
+def test_event_plan_never_reaches_scoring(tmp_path, monkeypatch, cover):
+    path = tmp_path / "求职简历.docx"
+    _write_document(path, [
+        "某职业技术学院", cover, "联系人：测试同学",
+        "教育经历：大数据技术专业参赛团队", "项目经历：展示数据清洗与可视化",
+        "专业技能：Excel、Python、SQL", "一、活动背景：展示课程成果",
+        "二、活动流程：签到、演示、评审", "三、经费预算：布置与材料",
+    ])
+    monkeypatch.setattr("app.services.analysis_pipeline.analyze_resume",
+                        lambda *args, **kwargs: pytest.fail("策划案进入了评分"))
+    with pytest.raises(ValueError, match="请上传个人求职简历"):
+        run_analysis_pipeline(path, "", "", False)
+
+
 def test_vocational_resume_without_numbers_scores_on_evidence_and_exports_comparison(tmp_path, monkeypatch):
     resume = tmp_path / "实训经历.docx"
     _write_document(resume, [

@@ -85,8 +85,13 @@ def fetch_public_page(url):
                     break
                 chunks.extend(chunk)
             raw = chunks.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+            job_posting = False
             title = host
             if response.headers.get_content_type() == "text/html":
+                job_posting = bool(re.search(
+                    r'<script\b[^>]*application/ld\+json[^>]*>[^<]*"@type"\s*:\s*"JobPosting"',
+                    raw, re.I,
+                ))
                 parser = PageText()
                 parser.feed(raw)
                 raw = "".join(parser.parts)
@@ -99,4 +104,5 @@ def fetch_public_page(url):
     if len(text) < 40:
         return {"status": "empty"}
     return {"status": "ok", "title": safe_text(title)[:180], "url": url, "text": text[:5700],
+            "job_posting": job_posting,
             "truncated": len(chunks) >= BODY_LIMIT or len(text) > 5700}

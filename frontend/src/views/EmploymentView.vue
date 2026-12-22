@@ -579,7 +579,11 @@ async function saveSkill() {
 function sources(turn) {
   const items = [...(turn.evidence?.search_jobs?.items || []), ...(turn.evidence?.search_public_jobs?.items || []),
     ...(turn.evidence?.search_public_web?.items || []), ...(turn.evidence?.read_public_page?.items || [])].filter((item) => item.url)
-  return [...new Map(items.map((item) => [item.url, item])).values()]
+  const unique = new Map()
+  for (const item of items) {
+    if (!unique.has(item.url) || item.verification) unique.set(item.url, item)
+  }
+  return [...unique.values()]
 }
 
 function activitySummary(turn) {
@@ -672,7 +676,7 @@ onBeforeUnmount(() => {
           </button>
           <div class="assistant-heading">
             <span class="assistant-symbol"><Sparkles :size="17" aria-hidden="true" /></span>
-            <div><h1>小智</h1><small>就业助手</small></div>
+            <div><h1>小智</h1><small>就业工作台</small></div>
           </div>
           <span v-if="current && current.turns.length">{{ current.title }}</span>
         </div>
@@ -874,8 +878,8 @@ onBeforeUnmount(() => {
         </div>
         <div v-else-if="!current?.turns.length" class="employment-welcome">
           <div class="welcome-icon"><Sparkles :size="25" stroke-width="1.8" /></div>
-          <h2>你好，我是小智</h2>
-          <p>查岗位、改简历、练面试，也可以把材料交给我整理。</p>
+          <h2>今天想准备哪一步？</h2>
+          <p>带上简历或目标岗位，从一段对话开始。</p>
           <div class="starter-grid">
             <button v-for="example in starters" :key="example.label" type="button"
               :aria-label="example.label" @click="startWith(example.prompt, example.needsResume)">
@@ -934,11 +938,18 @@ onBeforeUnmount(() => {
                 <a v-if="turn.evidence?.get_resume_report?.record_id" class="employment-button"
                   :href="rewriteReportUrl(turn.evidence.get_resume_report.record_id)"><FileText :size="16" />下载简历诊断报告</a>
               </div>
-              <details v-if="sources(turn).length">
-                <summary>查看参考来源</summary>
-                <ul>
-                  <li v-for="source in sources(turn)" :key="source.url">
-                    <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a><template v-if="source.type"> · {{ source.type }}</template>
+              <details v-if="sources(turn).length" class="source-panel"
+                :open="sources(turn).some((source) => source.education_quote)">
+                <summary>招聘与参考来源 · {{ sources(turn).length }}</summary>
+                <ul class="source-list">
+                  <li v-for="source in sources(turn)" :key="source.url" class="source-card">
+                    <div class="source-card-meta">
+                      <span>{{ source.source_kind || source.type || '公开资料' }}</span>
+                      <span v-if="source.verification === 'education_match'" class="source-match">学历层次符合</span>
+                      <span v-else-if="source.verification === 'unverified'">待核验</span>
+                    </div>
+                    <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }} <ArrowRight :size="13" /></a>
+                    <blockquote v-if="source.education_quote">{{ source.education_quote }}</blockquote>
                   </li>
                 </ul>
               </details>
@@ -1026,16 +1037,16 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .employment-workbench {
-  --ink: #172a3d;
-  --muted: #52677c;
-  --accent: var(--primary);
-  --line: #dbe5ef;
-  --chat-width: 820px;
+  --ink: #172c31;
+  --muted: #52666a;
+  --accent: #166554;
+  --line: #dbe6e2;
+  --chat-width: 840px;
   display: grid;
   grid-template-columns: 242px minmax(0, 1fr);
   height: 100dvh;
   min-height: 330px;
-  background: #f9fbfd;
+  background: #f7faf8;
   color: var(--ink);
 }
 .conversation-list {
@@ -1045,7 +1056,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   gap: 12px;
   padding: 21px 14px 13px;
-  background: linear-gradient(180deg, #ecf3fa, #f4f7fb 55%);
+  background: #edf4f0;
   border-right: 1px solid var(--line);
 }
 .employment-brand {
@@ -1074,7 +1085,7 @@ onBeforeUnmount(() => {
   font-weight: 650;
 }
 .new-thread { justify-content: flex-start; box-shadow: 0 4px 10px #163b661c; }
-.new-thread:hover, .employment-primary:hover { background: var(--primary-dark); }
+.new-thread:hover, .employment-primary:hover { background: #104d41; }
 .history-heading { display: grid; gap: 8px; margin: 5px 2px 0; }
 .history-heading h2 { margin: 0; color: var(--muted); font-size: 12px; font-weight: 700; }
 .history-filter { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: #fff; }
@@ -1102,7 +1113,7 @@ onBeforeUnmount(() => {
 .employment-account { width: 100%; border: 1px solid var(--line); background: #f8fbff; text-align: left; }
 .history-toggle, .history-close, .history-backdrop { display: none; }
 
-.employment-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: #fcfdff; }
+.employment-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: #fcfdfb; }
 .employment-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px clamp(14px, 3vw, 34px); border-bottom: 1px solid #e4ecf4; background: #fff; }
 .employment-header-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .assistant-heading { display: flex; align-items: center; gap: 9px; flex-shrink: 0; }
@@ -1117,11 +1128,11 @@ onBeforeUnmount(() => {
 .employment-notice button { padding: 2px; border: 0; background: transparent; color: inherit; }
 
 .employment-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 14px clamp(16px, 5vw, 64px); }
-.employment-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100%; padding: clamp(20px, 6vh, 68px) 0 14px; gap: 13px; text-align: center; background: radial-gradient(ellipse at 50% 38%, #edf5ff 0%, transparent 57%); }
+.employment-welcome { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; width: min(100%, var(--chat-width)); min-height: 100%; margin-inline: auto; padding: clamp(20px, 6vh, 68px) 0 14px; gap: 14px; }
 .welcome-icon { display: grid; place-items: center; width: 56px; height: 56px; border: 1px solid #dce8f6; border-radius: 17px; color: var(--accent); background: #e9f2ff; box-shadow: 0 6px 16px #194f8212; }
-.employment-welcome h2 { margin: 2px 0 0; font-size: clamp(21px, 4vw, 34px); line-height: 1.28; font-weight: 750; letter-spacing: -.02em; }
+.employment-welcome h2 { margin: 2px 0 0; font-size: clamp(25px, 4vw, 43px); line-height: 1.25; font-weight: 750; letter-spacing: -.035em; }
 .employment-welcome p { margin: 0; color: var(--muted); }
-.starter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; width: min(100%, 720px); margin: 10px 0 5px; }
+.starter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; width: 100%; margin: 16px 0 5px; }
 .starter-grid button { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 74px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 13px; background: #fff; color: #233e59; text-align: left; box-shadow: 0 2px 4px #15314e06; transition: border-color 150ms, background 150ms, box-shadow 150ms; }
 .starter-grid button:hover { background: #f3f8ff; border-color: #a4c1e1; box-shadow: 0 5px 14px #194f8216; }
 .starter-icon { display: grid; place-items: center; width: 35px; height: 35px; flex-shrink: 0; border-radius: 10px; color: var(--accent); background: #eaf3ff; }
@@ -1145,6 +1156,16 @@ onBeforeUnmount(() => {
 .employment-answer a { color: #1c5297; }
 .employment-answer details { width: fit-content; max-width: 100%; margin: 9px 0; padding: 6px 10px; border-radius: 7px; background: #f0f5fa; }
 .employment-answer ul { padding-left: 20px; }
+.employment-answer .source-panel { width: 100%; padding: 10px 12px; background: #f3f7f4; border: 1px solid var(--line); }
+.source-panel summary { cursor: pointer; font-size: 13px; font-weight: 650; }
+.source-panel .source-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 8px; padding: 0; margin: 10px 0 0; list-style: none; }
+.source-card { min-width: 0; padding: 10px 12px; background: white; border: 1px solid var(--line); border-radius: 9px; }
+.source-card-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; margin-bottom: 5px; color: var(--muted); font-size: 12px; }
+.source-card-meta .source-match { color: #166554; font-weight: 700; }
+.source-card a { color: #174d42; font-weight: 650; text-underline-offset: 3px; }
+.source-card a svg { vertical-align: -2px; }
+.source-card blockquote { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+.employment-workbench :is(button, a, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .employment-answer .answer-activity { width: min(100%, 450px); margin: 8px 0 10px; padding: 0; background: transparent; }
 .answer-activity summary { display: inline-flex; align-items: center; gap: 5px; padding: 4px 0; color: var(--muted); font-size: 13px; cursor: pointer; list-style: none; }
 .answer-activity summary::-webkit-details-marker { display: none; }

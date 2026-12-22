@@ -27,6 +27,7 @@ from app.services.employment_model import ACTIVITY_LABELS, MODEL_SKILL, WEB_TOOL
 from app.services.employment_office import EXPORT_TOOLS, SlideData, WorksheetData, office_text, prepare_sheets, prepare_slides
 from app.services.employment_standards import review_resume
 from app.services.employment_web import fetch_public_page
+from app.services.recruitment_evidence import education_level, verify_recruitment
 from app.services.external_evidence import build_external_evidence
 from app.services.interview_engine import build_interview_prep
 from app.services.job_market import list_public_jobs
@@ -161,18 +162,19 @@ def public_source_type(title):
     return "相关岗位资料"
 
 
-def search_web(position, region):
+def search_web(position, region, education=""):
     """Send only bounded public job labels to the configured search provider."""
     if not position:
         return {"status": "missing_position", "items": []}
     key = os.getenv("EMPLOYMENT_BRAVE_SEARCH_KEY", "").strip()
     if not key:
-        return search_with_qwen(position, region)
+        result = search_with_qwen(position, region, education=education)
+        return verify_recruitment(result["items"], position, education) if result["items"] else result
     try:
         response = requests.get(
             "https://api.search.brave.com/res/v1/web/search",
             headers={"X-Subscription-Token": key, "Accept": "application/json"},
-            params={"q": " ".join(filter(None, [position, region, "招聘 岗位职责 任职要求"])), "count": 5},
+            params={"q": " ".join(filter(None, [position, region, education, "招聘 官网 岗位详情 任职要求"])), "count": 12},
             timeout=(5, 10),
         )
         response.raise_for_status()
@@ -184,10 +186,10 @@ def search_web(position, region):
               "type": public_source_type(str(row.get("title", ""))), "checked_at": utc_now().date().isoformat()}
              for row in rows]
     items = [item for item in items if item["url"] and useful_search_title(item["title"], position)]
-    return {"status": "ok" if items else "empty", "items": items[:5]}
+    return verify_recruitment(items, position, education)
 
 
-def search_with_qwen(position, region, *, general=False):
+def search_with_qwen(position, region, *, general=False, education=""):
     config = get_ai_runtime_config()
     if not config["api_key"] or config["provider"] != "openai_compatible":
         return {"status": "unconfigured", "items": []}
@@ -200,7 +202,8 @@ def search_with_qwen(position, region, *, general=False):
     url = f"https://{host}/api/v1/services/aigc/text-generation/generation"
     headers = {"Authorization": f"Bearer {config['api_key']}", "X-DashScope-SSE": "enable"}
     query = f"查询以下主题的公开资料，优先政府或机构官网：{position}。只总结来源里能看到的事实。" if general else (
-        f"查询公开招聘或职业标准。岗位：{position}。地区：{region or '不限'}。"
+        f"查询公开招聘。岗位：{position}。地区：{region or '不限'}。求职者学历：{education or '未提供'}。"
+        "优先企业官方招聘站、政府公告、学校就业网、BOSS直聘或同类招聘平台的单个岗位详情。"
         "依据搜索到的页面，分别简要列出已披露的学历、技能和经验要求；页面未披露则写未查明，并区分一般岗位资料和在招岗位。"
         "不要把检索片段推断为所有或多数岗位的要求。"
     )
@@ -246,7 +249,7 @@ def search_with_qwen(position, region, *, general=False):
             items.append({"title": title[:150], "url": url,
                           "snippet": str(row.get("snippet") or row.get("description") or row.get("summary") or "")[:320],
                           "type": public_source_type(title), "checked_at": utc_now().date().isoformat()})
-    return {"status": "ok" if items else "empty", "items": items[:5],
+    return {"status": "ok" if items else "empty", "items": items[:5 if general else 12],
             "source_summary": user_answer(synthesis) if items and not is_waiting_answer(synthesis) else ""}
 
 
@@ -292,9 +295,11 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
         return {"items": items[:5], "status": "ok" if sufficient else "insufficient"}
 
     @server.tool()
-    async def search_public_jobs(position: str, region: str = "") -> dict:
-        """Find public recruiting information for a public job title and optional location."""
-        return await anyio.to_thread.run_sync(search_web, public_label(position), public_label(region, 30))
+    async def search_public_jobs(position: str, region: str = "", education: str = "") -> dict:
+        """查招聘原文。education 传入对话中用户明确说过的学历（如大专），未知留空。"""
+        args = (public_label(position), public_label(region, 30))
+        level = education_level(education)
+        return await anyio.to_thread.run_sync(search_web, *args, *((level,) if level else ()))
 
     @server.tool()
     def read_diagnosis(position: str = "", requirements: str = "") -> dict:
