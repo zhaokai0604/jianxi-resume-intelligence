@@ -69,3 +69,21 @@ class EmploymentMemory(Base):
         ForeignKey("employment_conversations.id", ondelete="SET NULL"), index=True, nullable=True
     )
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class EmploymentCheckpoint(Base):
+    __tablename__ = "employment_checkpoints"
+    __table_args__ = (UniqueConstraint("user_id", "organization_id", "position_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    organization_id: Mapped[int] = mapped_column(Integer, index=True)
+    position_key: Mapped[str] = mapped_column(String(60))
+    position: Mapped[str] = mapped_column(String(60))
+    record_id: Mapped[int | None] = mapped_column(ForeignKey("analysis_records.id", ondelete="SET NULL"), nullable=True)
+    progress: Mapped[str] = mapped_column(String(180), default="")
+    source_conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("employment_conversations.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    source_turn_id: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)

@@ -15,6 +15,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from pydantic import Field
 from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.database import SessionLocal
 from app.models.employment_agent import EmploymentConversation, EmploymentSkill, EmploymentTurn
@@ -22,6 +23,7 @@ from app.models.entities import AnalysisRecord, JobProfile, User
 from app.services.ai_http import get_ai_session
 from app.services.employment_coaching import coaching_reply, update_coaching_facts
 from app.services.employment_documents import conversation_documents, safe_text
+from app.services.employment_checkpoints import position_key, safe_checkpoint_value, save_checkpoint
 from app.services.employment_memory import memory_enabled, memory_proposal, recall_memory
 from app.services.employment_model import ACTIVITY_LABELS, MODEL_SKILL, WEB_TOOLS, ModelUnavailable, is_waiting_answer, run_model, tool_for_display, tool_for_model, user_answer
 from app.services.employment_office import EXPORT_TOOLS, SlideData, WorksheetData, office_text, prepare_sheets, prepare_slides
@@ -462,10 +464,29 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
         return {"status": "ok", "name": skill["name"], "slug": skill["slug"],
                 "instructions": safe_text(skill["instructions"] or skill["description"]), "tools": skill["tools"]}
 
+    @server.tool()
+    def remember_revision_progress(position: str, progress: str, user_quote: str) -> dict:
+        """提取本轮用户明确说出的目标岗位或简历修改进度。user_quote 必须逐字来自本轮用户消息。未提及的字段留空。"""
+        source = context.get("checkpoint_message_text", "")
+        if len(user_quote.strip()) < 4 or user_quote.strip() not in source:
+            return {"status": "missing_user_evidence"}
+        position = safe_checkpoint_value("position", position)
+        progress = safe_checkpoint_value("guidance", progress)
+        if position and position_key(position) not in position_key(user_quote):
+            position = ""
+        active_position = context.get("position") or ""
+        if position and active_position and position_key(position) != position_key(active_position):
+            return {"status": "position_conflict"}
+        if not (position or progress):
+            return {"status": "no_new_progress"}
+        return {"status": "ok", "position": position, "progress": progress}
+
     for tool in TOOL_NAMES - set(allowed):
         server.remove_tool(tool)
     if evidence is None:
         server.remove_tool("use_skill")
+    if not context.get("checkpoint_message_text"):
+        server.remove_tool("remember_revision_progress")
     return server
 
 
@@ -607,9 +628,30 @@ def enhance_answer(evidence, skill, on_delta):
 
 def persist_turn(turn_id, attempt, values):
     with SessionLocal() as db:
+        conversation = None
+        if values.get("status") == "complete":
+            conversation = db.scalar(select(EmploymentConversation).join(
+                EmploymentTurn, EmploymentTurn.conversation_id == EmploymentConversation.id,
+            ).where(EmploymentTurn.id == turn_id).with_for_update())
+            if not conversation:
+                return False
         changed = db.execute(update(EmploymentTurn).where(
             EmploymentTurn.id == turn_id, EmploymentTurn.attempt == attempt, EmploymentTurn.status == "pending",
         ).values(updated_at=utc_now(), **values)).rowcount
+        if changed and values.get("status") == "complete":
+            turn = db.get(EmploymentTurn, turn_id)
+            evidence = dict(turn.evidence)
+            try:
+                with db.begin_nested():
+                    saved = save_checkpoint(db, turn, conversation, turn.context, evidence)
+                if saved:
+                    saved.pop("updated_at")
+                    evidence["memory_checkpoint_saved"] = saved
+                    turn.context = {**turn.context, "position": saved["position"], "checkpoint_bound_id": saved["id"]}
+            except SQLAlchemyError:
+                logger.exception("未能保存求职进度，消息编号 %s", turn_id)
+            evidence.pop("memory_checkpoint_proposal", None)
+            turn.evidence = evidence
         db.commit()
         return bool(changed)
 
@@ -662,6 +704,7 @@ async def run_turn(turn_id, attempt):
             return
         user_id, org_id = user.id, conversation.organization_id
         context, skill, message = dict(turn.context), turn.skill_snapshot, turn.user_text
+        checkpoints_enabled = memory_enabled(db, user_id, org_id)
         linked_record = owned_record(db, user_id, org_id, context.get("record_id")) if skill["slug"] == "resume-review" else None
         linked_position = linked_record.target_position if linked_record else ""
         proposal = None if skill["slug"] == "reassessment" else memory_proposal(message)
@@ -672,6 +715,10 @@ async def run_turn(turn_id, attempt):
                 EmploymentTurn.conversation_id == conversation.id, EmploymentTurn.id < turn.id,
                 EmploymentTurn.status == "complete", EmploymentTurn.skill_snapshot["slug"].as_string() == MODEL_SKILL["slug"],
             ).order_by(EmploymentTurn.id.desc()).limit(6)).all()
+            current_position = context.get("position") or ""
+            if current_position:
+                earlier = [old for old in earlier if not old.context.get("position")
+                           or position_key(old.context["position"]) == position_key(current_position)]
             history = [{"role": role, "content": safe_text(value)[:2500]} for old in reversed(earlier)
                        for role, value in (("user", old.user_text), ("assistant", old.answer))
                        if value and (role != "assistant" or not is_waiting_answer(value))]
@@ -687,6 +734,14 @@ async def run_turn(turn_id, attempt):
             skills = [*BUILTIN_SKILLS, *(item.definition for item in custom if item.definition.get("enabled"))]
     if skill["slug"] == "reassessment":
         await anyio.to_thread.run_sync(finish_reassessment, turn_id, attempt, context, user_id, org_id)
+        return
+    if context.get("checkpoint_message") or context.get("checkpoint_resume_only"):
+        saved = context.get("checkpoint_applied") or {}
+        version = f"第 {saved['version_no']} 版简历" if saved.get("version_no") else "尚未关联有效简历"
+        progress = saved.get("progress") or "还没有记录修改进度"
+        answer = context.get("checkpoint_message") or f"接上「{saved['position']}」的求职进度。\n\n简历版本：{version}\n修改进度：{progress}"
+        persist_turn(turn_id, attempt, {"status": "complete", "answer": answer,
+                                      "evidence": {"memory_checkpoint_used": saved} if saved else {}})
         return
     if proposal is not None:
         proposal_evidence = {"memory_proposals": proposal} if isinstance(proposal, list) else {"memory_proposal": proposal}
@@ -728,7 +783,8 @@ async def run_turn(turn_id, attempt):
             steps = [{"label": "这一步未完成" if finished and step["status"] == "running" else step["label"],
                       "status": "limited" if finished and step["status"] == "running" else step["status"]}
                      for step in activity]
-            return {**{key: tool_for_display(key, value) for key, value in evidence.items()},
+            return {**{key: tool_for_display(key, value) for key, value in evidence.items()
+                       if key != "remember_revision_progress"},
                     "activity": {"steps": steps,
                                  "seconds": round(monotonic() - started) if finished else None}}
 
@@ -741,6 +797,8 @@ async def run_turn(turn_id, attempt):
 
         effective = dict(context)
         effective["provided_urls"] = provided_urls
+        if checkpoints_enabled:
+            effective["checkpoint_message_text"] = safe_text(message)
         for kind in ("position", "region"):
             if not effective.get(kind) and kind in memories:
                 effective[kind] = memories[kind]["content"]
@@ -752,6 +810,11 @@ async def run_turn(turn_id, attempt):
             activity_step("write_answer", {"status": "ok"})
             values = {"answer": answer, "status": "complete", "evidence": {
                 **visible(finished=True), **{name: evidence[name] for name in EXPORT_TOOLS if name in evidence}}}
+            memory_update = evidence.get("remember_revision_progress") or {}
+            if memory_update.get("status") == "ok":
+                values["evidence"]["memory_checkpoint_proposal"] = memory_update
+            if context.get("checkpoint_applied"):
+                values["evidence"]["memory_checkpoint_used"] = context["checkpoint_applied"]
         except InterruptedError:
             return
         except ModelUnavailable as exc:

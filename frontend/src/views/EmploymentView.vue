@@ -51,6 +51,7 @@ const reassessmentDialog = ref(null)
 const revisionFile = ref(null)
 const memoryState = ref({ enabled: false, items: [] })
 const memoryDraft = ref(null)
+const checkpointDraft = ref(null)
 const memoryMessage = ref('')
 const memoryBusy = ref(false)
 const clearMemory = ref(false)
@@ -60,7 +61,8 @@ const threadBusy = ref(false)
 const threadError = ref('')
 const removeLinkedMemories = ref(false)
 const memoryLabels = { position: '目标岗位', region: '意向城市', stage: '求职阶段', experience: '实践摘要', guidance: '指导偏好' }
-const linkedMemories = computed(() => memoryState.value.items.filter(
+const checkpoints = computed(() => memoryState.value.checkpoints || [])
+const linkedMemories = computed(() => [...memoryState.value.items, ...checkpoints.value].filter(
   (entry) => entry.source_conversation_id === threadAction.value?.entry.id,
 ))
 const composer = ref(null)
@@ -274,6 +276,7 @@ async function finishThreadAction() {
 
 async function openMemory() {
   memoryDraft.value = null
+  checkpointDraft.value = null
   clearMemory.value = false
   memoryMessage.value = ''
   memoryDialog.value.showModal()
@@ -292,6 +295,7 @@ async function changeMemory(action) {
     await action()
     memoryState.value = await employmentApi.memories()
     memoryDraft.value = null
+    checkpointDraft.value = null
     clearMemory.value = false
   } catch (error) {
     memoryMessage.value = error.message
@@ -303,6 +307,11 @@ async function changeMemory(action) {
 
 function confirmMemory(turn, proposed) {
   return changeMemory(() => employmentApi.saveMemory({ ...proposed, source_turn_id: turn.id }))
+}
+
+function editCheckpoint(entry) {
+  memoryDraft.value = null
+  checkpointDraft.value = { id: entry.id, position: entry.position, progress: entry.progress, record_id: entry.record_id }
 }
 
 async function refreshThread(id, generation, initial = false) {
@@ -333,6 +342,15 @@ async function refreshThread(id, generation, initial = false) {
     position.value = lastTurn.reassessment.position
     const records = await fetchHistory({ limit: 100, includeTotal: false }).catch(() => null)
     if (records && generation === requestGeneration) resumes.value = readyRecords(records)
+  }
+  if (lastTurn?.checkpoint_used) {
+    position.value = lastTurn.context.position
+    recordId.value = lastTurn.context.record_id || null
+    compareId.value = null
+  } else if (lastTurn?.checkpoint_saved && submittedPosition?.id === id
+      && recordId.value === submittedPosition.recordId) {
+    recordId.value = lastTurn.context.record_id || null
+    compareId.value = lastTurn.context.compare_record_id || null
   }
   await nextTick()
   if (following && messageList.value) messageList.value.scrollTop = messageList.value.scrollHeight
@@ -399,7 +417,7 @@ async function send() {
       attemptPayload = { context, key: requestId() }
       attemptConversation = id
     }
-    submittedPosition = { id, position: context.position }
+    submittedPosition = { id, position: context.position, recordId: context.record_id }
     await employmentApi.send(id, { ...context, request_key: attemptPayload.key })
     attemptPayload = null
     if (generation !== requestGeneration) return
@@ -736,7 +754,9 @@ onBeforeUnmount(() => {
               <label v-if="linkedMemories.length" class="memory-checkbox">
                 <input v-model="removeLinkedMemories" type="checkbox" />同时删除这段对话保存的求职记忆
               </label>
-              <ul v-if="linkedMemories.length"><li v-for="entry in linkedMemories" :key="entry.id">{{ entry.content }}</li></ul>
+              <ul v-if="linkedMemories.length">
+                <li v-for="entry in linkedMemories" :key="(entry.kind || 'position-progress') + entry.id">{{ entry.content || entry.position }}</li>
+              </ul>
             </template>
             <div class="employment-actions">
               <button type="button" class="employment-button" :disabled="threadBusy" @click="threadDialog.close()">取消</button>
@@ -772,7 +792,7 @@ onBeforeUnmount(() => {
               <span class="memory-icon"><Brain :size="22" /></span>
               <div>
                 <h2 id="memory-dialog-title">求职记忆</h2>
-                <p>管理你确认保存的求职偏好和脱敏经历。</p>
+                <p>按岗位管理自动保存的简历版本和修改进度，也可编辑已确认的求职偏好。</p>
               </div>
             </div>
             <button type="button" class="employment-button memory-close" aria-label="关闭求职记忆" @click="memoryDialog.close()"><X :size="18" /></button>
@@ -787,8 +807,49 @@ onBeforeUnmount(() => {
             <span class="memory-switch" aria-hidden="true"></span>
           </button>
           <p v-if="memoryMessage" role="alert" class="skill-notice">{{ memoryMessage }}</p>
+          <div class="memory-list-heading">
+            <h3>岗位进度</h3><span>{{ checkpoints.length }} 条</span>
+          </div>
+          <ul v-if="checkpoints.length" class="memory-list" aria-label="已保存的岗位进度">
+            <li v-for="entry in checkpoints" :key="entry.id">
+              <div class="memory-entry">
+                <strong>{{ entry.position }}</strong>
+                <p>{{ entry.version_no ? `简历第 ${entry.version_no} 版` : '未关联简历' }}</p>
+                <p v-if="entry.progress">{{ entry.progress }}</p>
+                <RouterLink v-if="entry.source_conversation_id" class="checkpoint-source"
+                  :to="{ name: 'employment', params: { conversationId: entry.source_conversation_id } }"
+                  @click="memoryDialog.close()">查看来源对话</RouterLink>
+              </div>
+              <div class="employment-actions">
+                <button type="button" class="employment-button" :aria-label="'编辑' + entry.position + '进度'"
+                  @click="editCheckpoint(entry)">编辑</button>
+                <button type="button" class="employment-button" :disabled="memoryBusy" :aria-label="'删除' + entry.position + '进度'"
+                  @click="changeMemory(() => employmentApi.deleteCheckpoint(entry.id))">删除</button>
+              </div>
+            </li>
+          </ul>
+          <div v-else class="memory-empty"><p>确定岗位后，小智会记录简历版本和修改进度。新开对话说「继续上次」即可接续。</p></div>
+          <form v-if="checkpointDraft" class="thread-form memory-form"
+            @submit.prevent="changeMemory(() => employmentApi.editCheckpoint(checkpointDraft.id, {
+              position: checkpointDraft.position, progress: checkpointDraft.progress, record_id: checkpointDraft.record_id,
+            }))">
+            <label>目标岗位<input v-model.trim="checkpointDraft.position" maxlength="60" required /></label>
+            <label>简历版本<select v-model="checkpointDraft.record_id">
+              <option :value="null">不关联简历</option>
+              <option v-if="checkpointDraft.record_id && !resumes.some((item) => item.id === checkpointDraft.record_id)"
+                :value="checkpointDraft.record_id">保留当前版本</option>
+              <option v-for="item in resumes" :key="item.id" :value="item.id">
+                {{ item.filename }} · v{{ item.version_no || 1 }}
+              </option>
+            </select></label>
+            <label>修改进度<textarea v-model.trim="checkpointDraft.progress" maxlength="180" rows="2" /></label>
+            <div class="employment-actions">
+              <button class="employment-button" type="submit" :disabled="memoryBusy">保存岗位进度</button>
+              <button class="employment-button" type="button" @click="checkpointDraft = null">取消编辑</button>
+            </div>
+          </form>
           <div v-if="memoryState.items.length" class="memory-list-heading">
-            <h3>已保存的记忆</h3><span>{{ memoryState.items.length }} 条</span>
+            <h3>已确认的求职偏好</h3><span>{{ memoryState.items.length }} 条</span>
           </div>
           <ul v-if="memoryState.items.length" class="memory-list" aria-label="已保存的记忆">
             <li v-for="entry in memoryState.items" :key="entry.id">
@@ -802,8 +863,8 @@ onBeforeUnmount(() => {
             </li>
           </ul>
           <div v-else-if="!memoryDraft" class="memory-empty">
-            <strong>还没有保存的记忆</strong>
-            <p v-if="memoryState.enabled">可以在这里添加，也可以在对话中请助手记住你的目标岗位。</p>
+            <strong>还没有手动保存的偏好</strong>
+            <p v-if="memoryState.enabled">可在这里添加意向城市、求职阶段或指导偏好。</p>
           </div>
           <form v-if="memoryDraft && memoryState.enabled" class="thread-form memory-form"
             @submit.prevent="changeMemory(() => employmentApi.saveMemory(memoryDraft))">
@@ -816,10 +877,10 @@ onBeforeUnmount(() => {
               <button class="employment-button" type="button" @click="memoryDraft = null">取消编辑</button>
             </div>
           </form>
-          <div v-if="(memoryState.enabled && !memoryDraft) || memoryState.items.length || clearMemory" class="employment-actions memory-actions">
+          <div v-if="(memoryState.enabled && !memoryDraft) || memoryState.items.length || checkpoints.length || clearMemory" class="employment-actions memory-actions">
             <button v-if="memoryState.enabled && !memoryDraft" type="button" class="employment-button memory-add"
-              @click="memoryDraft = { kind: 'position', content: '' }"><Plus :size="16" />添加记忆</button>
-            <button v-if="memoryState.items.length && !clearMemory" type="button" class="employment-button"
+              @click="memoryDraft = { kind: 'region', content: '' }"><Plus :size="16" />添加偏好</button>
+            <button v-if="(memoryState.items.length || checkpoints.length) && !clearMemory" type="button" class="employment-button"
               @click="clearMemory = true">清空记忆</button>
             <button v-if="clearMemory" type="button" class="employment-button danger-action" :disabled="memoryBusy"
               @click="changeMemory(() => employmentApi.deleteMemory())">确认清空全部记忆</button>
@@ -909,6 +970,11 @@ onBeforeUnmount(() => {
                 </ol>
               </details>
               <EmploymentReply v-if="turn.answer" :text="turn.answer" />
+              <div v-if="turn.checkpoint_used || turn.checkpoint_saved" class="checkpoint-line">
+                <span><Brain :size="15" aria-hidden="true" />{{ turn.checkpoint_used ? '已接续' : '已保存进度' }} ·
+                  {{ (turn.checkpoint_used || turn.checkpoint_saved).position }}</span>
+                <button type="button" class="employment-button" @click="openMemory">管理记忆</button>
+              </div>
               <div v-for="proposed in (turn.memory_proposal ? [turn.memory_proposal] : turn.memory_proposals || [])"
                 :key="proposed.kind" class="memory-card">
                 <strong>{{ memoryLabels[proposed.kind] }}</strong><p>{{ proposed.content }}</p>
@@ -1165,6 +1231,9 @@ onBeforeUnmount(() => {
 .source-card a { color: #174d42; font-weight: 650; text-underline-offset: 3px; }
 .source-card a svg { vertical-align: -2px; }
 .source-card blockquote { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+.checkpoint-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 10px; color: var(--primary-dark); font-size: 13px; }
+.checkpoint-line > span { display: inline-flex; align-items: center; gap: 5px; padding: 6px 8px; background: var(--primary-soft); border-radius: 7px; }
+.checkpoint-source { display: inline-flex; align-items: center; min-height: 28px; color: var(--primary-dark); font-size: 12px; }
 .employment-workbench :is(button, a, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .employment-answer .answer-activity { width: min(100%, 450px); margin: 8px 0 10px; padding: 0; background: transparent; }
 .answer-activity summary { display: inline-flex; align-items: center; gap: 5px; padding: 4px 0; color: var(--muted); font-size: 13px; cursor: pointer; list-style: none; }

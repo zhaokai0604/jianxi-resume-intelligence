@@ -24,6 +24,96 @@ def login(client, username="sysadmin", password="Password1"):
     assert response.status_code == 200
 
 
+def test_cross_conversation_checkpoints_restore_edit_and_delete_by_position(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+    monkeypatch.setattr(employment_model, "model_completion", lambda *args: {"content": "可以继续整理你的简历。"})
+    with SessionLocal() as db:
+        user = db.query(User).filter_by(username="sysadmin").one()
+        resume = AnalysisRecord(user_id=user.id, organization_id=user.organization_id, status="success",
+                                original_filename="脱敏简历.docx", target_position="Java后端", version_no=2)
+        db.add(resume)
+        db.commit()
+        record_id = resume.id
+    base = "/api/employment"
+
+    def conversation():
+        return f'{base}/conversations/{client.post(f"{base}/conversations").json()["id"]}'
+
+    def ask(path, text, **fields):
+        response = client.post(path + "/turns", json={"text": text, "request_key": str(uuid4()), **fields})
+        assert response.status_code == 202, response.text
+        turn = client.get(path).json()["turns"][-1]
+        assert turn["status"] == "complete", turn
+        return turn
+
+    first = conversation()
+    saved = ask(first, "我想投Java后端，已经改到项目经历。", record_id=record_id)["checkpoint_saved"]
+    assert (saved["position"], saved["record_id"], saved["version_no"], saved["progress"]) == (
+        "Java后端", record_id, 2, "已经改到项目经历",
+    )
+    second = ask(first, "我准备投设备运维，修改进度：待补实训记录", position="Java后端", record_id=record_id)
+    assert second["context"]["record_id"] is None
+    assert second["checkpoint_saved"]["position"] == "设备运维"
+    assert ask(conversation(), "继续上次")["checkpoint_used"]["position"] == "设备运维"
+    java_thread = conversation()
+    resumed = ask(java_thread, "继续上次的Java后端", position="", record_id=None)
+    assert resumed["context"]["record_id"] == record_id and resumed["checkpoint_used"]["progress"] == "已经改到项目经历"
+    assert "第 2 版简历" in resumed["answer"]
+    url = f'{base}/memories/checkpoints/{saved["id"]}'
+    updated = client.put(url, json={"position": "Java后端", "progress": "待核对回归测试证据", "record_id": record_id})
+    assert updated.status_code == 200
+    assert ask(conversation(), "继续上次的Java后端")["checkpoint_used"]["progress"] == "待核对回归测试证据"
+    client.put(f"{base}/memories/settings", json={"enabled": False})
+    disabled = ask(conversation(), "继续上次")
+    assert "求职记忆已关闭" in disabled["answer"] and disabled["checkpoint_used"] is None
+    assert ask(conversation(), "目标岗位：电商运营")["checkpoint_saved"] is None
+    client.put(f"{base}/memories/settings", json={"enabled": True})
+    assert client.delete(url).status_code == 200
+    assert ask(java_thread, "我已经改到技能说明")["checkpoint_saved"] is None
+    assert ask(conversation(), "继续上次的Java后端")["checkpoint_used"] is None
+    assert [row["position"] for row in client.get(f"{base}/memories").json()["checkpoints"]] == ["设备运维"]
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/register", json={
+        "username": "checkpointother", "password": "Password2", "confirm_password": "Password2",
+    }).status_code in {200, 201}
+    assert client.get(f"{base}/memories").json()["checkpoints"] == []
+    assert ask(conversation(), "继续上次")["checkpoint_used"] is None
+
+
+def test_model_can_save_a_grounded_revision_update(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+
+    def completion(config, messages, tools):
+        if messages[-1]["role"] == "tool":
+            return {"content": "下次可以从接口异常用例继续。"}
+        return {"tool_calls": [{"id": "progress", "type": "function", "function": {
+            "name": "remember_revision_progress", "arguments": dumps({
+                "position": "软件测试", "progress": "已补写登录用例，接下来补接口异常用例",
+                "user_quote": "求职方向是软件测试，登录用例这部分已经写进去了",
+            }),
+        }}]}
+
+    monkeypatch.setattr(employment_model, "model_completion", completion)
+    conversation = client.post("/api/employment/conversations").json()["id"]
+    path = f"/api/employment/conversations/{conversation}"
+    payload = {"request_key": str(uuid4()), "text": "求职方向是软件测试，登录用例这部分已经写进去了。"}
+    assert client.post(f"{path}/turns", json=payload).status_code == 202
+    turn = client.get(path).json()["turns"][-1]
+    assert turn["checkpoint_saved"]["position"] == "软件测试"
+    assert turn["checkpoint_saved"]["progress"] == "已补写登录用例，接下来补接口异常用例"
+    assert "remember_revision_progress" not in turn["evidence"]
+
+
 def test_model_selects_tools_for_document_and_remembers_turn(client, monkeypatch):
     login(client)
     monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
@@ -348,7 +438,7 @@ def test_resume_coaching_uses_student_evidence_then_switches_job(client, monkeyp
     assert all(term in third["answer"] for term in ("建议表述", "Postman", "12条测试用例", "3个缺陷", "回归复测"))
     fourth = ask("我想投轨道信号检修助理，帮我查招聘要求", region="西安")
     assert fourth["skill"]["slug"] == "job-search"
-    assert fourth["context"]["record_id"] == record_id
+    assert fourth["context"]["record_id"] is None
     assert fourth["context"]["position"] == "轨道信号检修助理"
     assert ("轨道信号检修助理", "西安") in searched
     assert fourth["evidence"]["search_public_jobs"]["items"][0]["url"] == "https://example.org/jobs"
@@ -497,6 +587,9 @@ def test_conversation_reassesses_same_job_and_original_weights(client, monkeypat
     assert any("Postman" in change["after"] for change in result["changes"])
     assert any(item["reasons"] and item["delta"] for item in result["dimensions"])
     assert turn["context"]["record_id"] == result["after_id"]
+    assert turn["checkpoint_saved"]["record_id"] == result["after_id"]
+    assert turn["checkpoint_saved"]["version_no"] == 2
+    assert turn["checkpoint_saved"]["progress"] == "已完成第 2 版简历复评"
     with SessionLocal() as db:
         revision = db.get(AnalysisRecord, result["after_id"])
         assert revision.parent_record_id == base_id and revision.root_record_id == base_id

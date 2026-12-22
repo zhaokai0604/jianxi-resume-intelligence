@@ -66,6 +66,8 @@ education_found 只可说明该条目原文的学历要求；unverified 单列�
 同一能力出现不同证据状态时，说明文本显示了哪些能力线索、哪些具体条件仍要核对，避免把「待补充」表述为「没有相关经历」。
 词条和证据状态只表示文本线索。描述简历时用「有……线索」「简历提到……」，不要说已验证、完全匹配或擅自加引号。
 继续追问时，保留既有工具给出的证据状态，以工具输出为事实依据。旧答复只是上下文，不能把其中的推测变成简历原文。
+如果本轮用户明确说明新的目标岗位，或明确描述改完哪里、正在改哪里，使用 remember_revision_progress（工具可用时）。仅抽取本轮用户确认的事实，用简短脱敏摘要。建议、示例、搜索到的岗位和模型推断都不能当作已完成进度。
+如果收到已恢复的求职进度，按提供的岗位和简历版本继续。进度是历史上下文，需要引用简历原文时仍调用诊断。
 用户要求交付文件时，先处理资料，再选择对应导出工具：Word 用 export_word，Excel/表格文件用 export_xlsx，
 幻灯片/PPT 用 export_pptx。多个格式时在同一批并行调用；导出完成后自动提供下载入口。
 仅询问岗位、政策或资讯时在对话里回答。选择网页资料整理技能本身不代表需要导出。
@@ -181,6 +183,8 @@ async def run_model(server, history, message, context, skills, evidence, progres
                      "has_resume": bool(context.get("record_id")), "has_revision": bool(context.get("compare_record_id")),
                      "documents": [safe_text(item["filename"]) for item in conversation_documents(context)],
                      "preferred_skill": context.get("preferred_skill"), "公开网页访问": "允许" if web_enabled else "关闭",
+                     "已恢复的求职进度": {key: context["checkpoint_applied"][key] for key in ("position", "version_no", "progress")}
+                     if context.get("checkpoint_applied") else None,
                      "skills": catalog}, ensure_ascii=False)}]
     messages.extend(history)
     if prior_review:

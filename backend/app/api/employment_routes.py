@@ -19,6 +19,7 @@ from app.api.request_limits import enforce_upload_rate_limit
 from app.core.database import get_db
 from app.models.employment_agent import (
     EmploymentConversation,
+    EmploymentCheckpoint,
     EmploymentMemory,
     EmploymentMemorySettings,
     EmploymentSkill,
@@ -26,6 +27,9 @@ from app.models.employment_agent import (
 )
 from app.models.entities import AnalysisRecord
 from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, select_skill
+from app.services.employment_checkpoints import (
+    checkpoint_payload, checkpoint_scope, explicit_position, own_resume, position_key, resolve_checkpoint,
+)
 from app.services.employment_documents import DOCUMENT_COUNT, DOCUMENT_LIMIT, conversation_documents, read_attachment, render_word
 from app.services.employment_memory import memory_enabled, memory_payload, memory_scope, validate_memory
 from app.services.employment_model import MODEL_SKILL, is_waiting_answer, model_agent_enabled, user_answer
@@ -107,6 +111,14 @@ class MemorySetting(BaseModel):
     enabled: bool
 
 
+class CheckpointInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    position: str = Field(min_length=1, max_length=60)
+    progress: str = Field(default="", max_length=180)
+    record_id: int | None = Field(default=None, gt=0)
+
+
 class MemoryInput(BaseModel):
     kind: Literal["position", "region", "stage", "experience", "guidance"]
     content: str = Field(min_length=1, max_length=180)
@@ -145,7 +157,8 @@ def turn_payload(row, now=None):
     status = row.status
     if status == "pending" and row.updated_at < (now or utc_now()) - LEASE:
         status = "interrupted"
-    context = {key: value for key, value in row.context.items() if key not in {"document", "documents", "preferred_skill"}}
+    context = {key: value for key, value in row.context.items()
+               if key not in {"document", "documents", "preferred_skill"} and not key.startswith("checkpoint_")}
     names = [item["filename"] for item in conversation_documents(row.context)]
     if names:
         context.update(document_name=names[-1], document_names=names)
@@ -168,6 +181,8 @@ def turn_payload(row, now=None):
         "memory_proposal": row.evidence.get("memory_proposal"),
         "memory_proposals": row.evidence.get("memory_proposals", []),
         "memory_used": row.evidence.get("memory_used", []),
+        "checkpoint_saved": row.evidence.get("memory_checkpoint_saved"),
+        "checkpoint_used": row.evidence.get("memory_checkpoint_used"),
     }
 
 
@@ -251,6 +266,13 @@ def delete_conversation(
         db.execute(delete(EmploymentMemory).where(*linked))
     else:
         db.execute(update(EmploymentMemory).where(*linked).values(source_conversation_id=None))
+    linked_checkpoints = (EmploymentCheckpoint.source_conversation_id == item.id,
+                          EmploymentCheckpoint.user_id == actor.user.id,
+                          EmploymentCheckpoint.organization_id == actor.organization_id)
+    if remove_memories:
+        db.execute(delete(EmploymentCheckpoint).where(*linked_checkpoints))
+    else:
+        db.execute(update(EmploymentCheckpoint).where(*linked_checkpoints).values(source_conversation_id=None))
     db.execute(delete(EmploymentTurn).where(EmploymentTurn.conversation_id == item.id))
     db.execute(delete(EmploymentConversation).where(EmploymentConversation.id == item.id))
     db.commit()
@@ -261,7 +283,56 @@ def delete_conversation(
 def list_memories(actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
     user_id, org_id = actor.user.id, actor.organization_id
     rows = db.scalars(memory_scope(user_id, org_id).order_by(EmploymentMemory.kind))
-    return {"enabled": memory_enabled(db, user_id, org_id), "items": [memory_payload(row) for row in rows]}
+    checkpoints = db.scalars(checkpoint_scope(user_id, org_id).order_by(
+        EmploymentCheckpoint.updated_at.desc(), EmploymentCheckpoint.id.desc(),
+    )).all()
+    record_ids = {row.record_id for row in checkpoints if row.record_id}
+    records = {row.id: row for row in db.scalars(select(AnalysisRecord).where(
+        AnalysisRecord.id.in_(record_ids), AnalysisRecord.user_id == user_id,
+        AnalysisRecord.organization_id == org_id, AnalysisRecord.status == "success",
+    ))} if record_ids else {}
+    return {"enabled": memory_enabled(db, user_id, org_id), "items": [memory_payload(row) for row in rows],
+            "checkpoints": [checkpoint_payload(row, records.get(row.record_id)) for row in checkpoints]}
+
+
+@router.put("/memories/checkpoints/{checkpoint_id}")
+def edit_checkpoint(checkpoint_id: int, payload: CheckpointInput, actor: ActorContext = Depends(signed_in),
+                    db: Session = Depends(get_db)):
+    user_id, org_id = actor.user.id, actor.organization_id
+    row = db.scalar(checkpoint_scope(user_id, org_id).where(EmploymentCheckpoint.id == checkpoint_id).with_for_update())
+    if not row:
+        raise HTTPException(404, "找不到这条求职进度")
+    try:
+        position = validate_memory("position", payload.position)
+        progress = validate_memory("guidance", payload.progress) if payload.progress else ""
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    record = own_resume(db, user_id, org_id, payload.record_id)
+    if payload.record_id and not record:
+        raise HTTPException(404, "找不到这份简历")
+    row.position = position
+    row.position_key = position_key(position)
+    row.record_id = record.id if record else None
+    row.progress = progress
+    row.updated_at = utc_now()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "这个岗位已有求职进度，请直接编辑对应条目") from exc
+    return checkpoint_payload(row, record)
+
+
+@router.delete("/memories/checkpoints/{checkpoint_id}")
+def delete_checkpoint(checkpoint_id: int, actor: ActorContext = Depends(signed_in), db: Session = Depends(get_db)):
+    count = db.execute(delete(EmploymentCheckpoint).where(
+        EmploymentCheckpoint.id == checkpoint_id, EmploymentCheckpoint.user_id == actor.user.id,
+        EmploymentCheckpoint.organization_id == actor.organization_id,
+    )).rowcount
+    if not count:
+        raise HTTPException(404, "找不到这条求职进度")
+    db.commit()
+    return {"deleted": True}
 
 
 @router.put("/memories/settings")
@@ -316,8 +387,13 @@ def delete_memory(memory_id: int | None = None, actor: ActorContext = Depends(si
     count = db.execute(statement).rowcount
     if memory_id is not None and not count:
         raise HTTPException(404, "记忆不存在")
+    checkpoints_deleted = 0
+    if memory_id is None:
+        checkpoints_deleted = db.execute(delete(EmploymentCheckpoint).where(
+            EmploymentCheckpoint.user_id == actor.user.id, EmploymentCheckpoint.organization_id == actor.organization_id,
+        )).rowcount
     db.commit()
-    return {"deleted": count}
+    return {"deleted": count, "checkpoints_deleted": checkpoints_deleted} if memory_id is None else {"deleted": count}
 
 
 @router.post("/conversations/{conversation_id}/turns", status_code=202)
@@ -339,16 +415,39 @@ def create_turn(
     if previous and turn_payload(previous)["status"] == "pending":
         raise HTTPException(409, "上一条消息正在处理")
     context = dict(previous.context) if previous else {}
+    for key in ("checkpoint_applied", "checkpoint_message", "checkpoint_resume_only"):
+        context.pop(key, None)
     for key in ("record_id", "compare_record_id", "position", "region"):
         if key in payload.model_fields_set:
             context[key] = getattr(payload, key)
     if payload.web_enabled is not None:
         context["web_enabled"] = payload.web_enabled
+    declared_position = explicit_position(payload.text)
+    if declared_position:
+        context["position"] = declared_position
+    prior_position = previous.context.get("position") if previous else ""
+    if prior_position and context.get("position") and position_key(prior_position) != position_key(context["position"]):
+        context.pop("checkpoint_bound_id", None)
+        if previous.context.get("record_id") == context.get("record_id"):
+            context["record_id"] = None
+        context["compare_record_id"] = None
+    checkpoint, checkpoint_message = resolve_checkpoint(db, actor.user.id, actor.organization_id,
+                                                        payload.text, context.get("position"))
+    if checkpoint_message:
+        context["checkpoint_message"] = checkpoint_message
+    if checkpoint:
+        resume = own_resume(db, actor.user.id, actor.organization_id, checkpoint.record_id)
+        context.update(position=checkpoint.position, record_id=resume.id if resume else None, compare_record_id=None)
+        context["checkpoint_applied"] = checkpoint_payload(checkpoint, resume)
+        context["checkpoint_applied"].pop("updated_at")
+        context["checkpoint_bound_id"] = checkpoint.id
+        context["checkpoint_resume_only"] = not bool(re.search(r"[，,；;].{2,}", payload.text))
     if previous and previous.context.get("record_id") != context.get("record_id"):
         context.pop("coaching_active", None)
         context.pop("coaching_facts", None)
     if previous and previous.context.get("position") != context.get("position"):
-        context.pop("jd", None)
+        for key in ("jd", "coaching_active", "coaching_facts"):
+            context.pop(key, None)
     if any(
         value and not scope_records(db.query(AnalysisRecord), actor).filter(AnalysisRecord.id == value).first()
         for value in (context.get("record_id"), context.get("compare_record_id"))
