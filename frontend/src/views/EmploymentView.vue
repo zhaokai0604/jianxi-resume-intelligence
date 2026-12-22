@@ -595,6 +595,8 @@ async function saveSkill() {
 }
 
 function sources(turn) {
+  const recruitment = turn.evidence?.search_public_jobs
+  if (recruitment?.unavailable_count != null) return recruitment.items || []
   const items = [...(turn.evidence?.search_jobs?.items || []), ...(turn.evidence?.search_public_jobs?.items || []),
     ...(turn.evidence?.search_public_web?.items || []), ...(turn.evidence?.read_public_page?.items || [])].filter((item) => item.url)
   const unique = new Map()
@@ -1005,17 +1007,21 @@ onBeforeUnmount(() => {
                   :href="rewriteReportUrl(turn.evidence.get_resume_report.record_id)"><FileText :size="16" />下载简历诊断报告</a>
               </div>
               <details v-if="sources(turn).length" class="source-panel"
-                :open="sources(turn).some((source) => source.education_quote)">
+                :open="sources(turn).some((source) => source.verification)">
                 <summary>招聘与参考来源 · {{ sources(turn).length }}</summary>
                 <ul class="source-list">
                   <li v-for="source in sources(turn)" :key="source.url" class="source-card">
                     <div class="source-card-meta">
                       <span>{{ source.source_kind || source.type || '公开资料' }}</span>
-                      <span v-if="source.verification === 'education_match'" class="source-match">学历层次符合</span>
-                      <span v-else-if="source.verification === 'unverified'">待核验</span>
+                      <span v-if="source.recruitment_status === 'open'" class="source-match">已核验在招</span>
+                      <span v-else-if="source.verification" class="source-pending">在招状态待核验</span>
                     </div>
                     <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }} <ArrowRight :size="13" /></a>
-                    <blockquote v-if="source.education_quote">{{ source.education_quote }}</blockquote>
+                    <dl v-if="source.verification" class="source-facts">
+                      <div><dt>发布</dt><dd>{{ source.published_at || '未核实' }}<small v-if="source.freshness === 'older'"> · 超过 30 天</small></dd></div>
+                      <div><dt>截止</dt><dd>{{ source.application_deadline?.replace('T', ' ').replace('+08:00', '') || '未核实' }}</dd></div>
+                      <div><dt>学历</dt><dd>{{ source.education_quote || '未核实' }}<small v-if="source.verification === 'education_match'"> · 层次符合</small></dd></div>
+                    </dl>
                   </li>
                 </ul>
               </details>
@@ -1228,9 +1234,14 @@ onBeforeUnmount(() => {
 .source-card { min-width: 0; padding: 10px 12px; background: white; border: 1px solid var(--line); border-radius: 9px; }
 .source-card-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; margin-bottom: 5px; color: var(--muted); font-size: 12px; }
 .source-card-meta .source-match { color: #166554; font-weight: 700; }
+.source-card-meta .source-pending { color: #815b23; font-weight: 650; }
 .source-card a { color: #174d42; font-weight: 650; text-underline-offset: 3px; }
 .source-card a svg { vertical-align: -2px; }
-.source-card blockquote { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+.source-facts { display: grid; gap: 4px; margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+.source-facts > div { display: grid; grid-template-columns: 2.5em minmax(0, 1fr); gap: 6px; }
+.source-facts dt { font-weight: 650; }
+.source-facts dd { margin: 0; overflow-wrap: anywhere; }
+.source-facts small { font-size: inherit; }
 .checkpoint-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 10px; color: var(--primary-dark); font-size: 13px; }
 .checkpoint-line > span { display: inline-flex; align-items: center; gap: 5px; padding: 6px 8px; background: var(--primary-soft); border-radius: 7px; }
 .checkpoint-source { display: inline-flex; align-items: center; min-height: 28px; color: var(--primary-dark); font-size: 12px; }

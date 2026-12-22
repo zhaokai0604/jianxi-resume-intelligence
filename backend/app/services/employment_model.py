@@ -54,10 +54,11 @@ documents 列出当前对话中的普通附件，可以和已关联的简历同�
 要读已附招聘或其他文档，用 read_document。查岗位时可以先查岗位库，库不足或用户明确要求联网时查公开网页；
 如果搜索失败，据实说明。网址和出处只引用工具实际返回的来源，区分岗位要求、公开参考与学生证据。
 招聘问题优先根据来源逐项说明学历、技能和经验。来源没写的条件标清未查到；搜索日期不能当成公告发布日期。
-用户要招聘简章、公司名单、可投岗位或近期在招岗位时，使用 search_public_jobs（可按岗位分开查），不要用博客或通用网页搜索给出投递结论。
+用户要招聘简章、公司名单、可投岗位或近期在招岗位时，使用 search_public_jobs（可按岗位分开查），不要用博客或通用网页搜索给出投递结论。用户给出单个岗位原文链接时用该工具的 original_url。结果为空时可用同类岗位常见名称再搜一次，地区及学历条件保持一致。
 从用户当前消息和历史用户消息读取明确说过的学历，传给 search_public_jobs；不得从专业、学校或模型旧回复猜学历。
-只把 verification 为 education_match 的条目列为学历符合，并逐条给出 education_quote 和原文链接。核对学历不代表满足全部条件或仍在招。
-education_found 只可说明该条目原文的学历要求；unverified 单列为待核验线索，不推断可投。若没有已核验匹配，明确说明并可请用户补充地区或岗位。
+只从 search_public_jobs 的结果推荐近期招聘。recruitment_status=open 且 verification=education_match 时，可说明已核验在招及学历层次符合；其他条目注明待核验的部分。
+逐条按工具返回的 published_at、application_deadline 和 education_quote 展示发布日期、截止时间和学历原文，缺项写「未核实」。checked_at 是核验时间，不能替代发布日期。
+打不开原文、仅有聚合页或已截止的链接不能作为在招岗位推荐。无已核验结果时，直接说明本次没有核实到符合条件的近期在招岗位，禁止用旧链接或其他网页搜索结果补足数量。
 只有明确的样本计数才能支持「多数岗位」或比例判断。否则逐条注明来源实际列出的条件。
 当当前对话禁止访问公开网页时，只使用对话、附件或本地资料。若用户询问时效性信息，只需简单说「联网已关闭」，再说明还能做什么。
 诊断用 read_diagnosis；两个已关联版本的同口径复评用 compare_versions。
@@ -121,6 +122,17 @@ def is_waiting_answer(answer):
 
 
 def web_summary(evidence):
+    recruitment = evidence.get("search_public_jobs") or {}
+    if "unavailable_count" in recruitment:
+        items = recruitment.get("items", [])
+        if not items:
+            return "本次没有找到能打开并核对的岗位原文。无法确认符合条件的近期在招岗位。"
+        confirmed = any(item["recruitment_status"] == "open" for item in items)
+        lead = "下面是能打开核对的招聘原文。" if confirmed else "本次没有核实到符合条件的近期在招岗位。以下原文可以打开，在招状态待核验。"
+        return lead + "\n\n" + "\n".join(
+            f"- {item['title']} · {'已核验在招' if item['recruitment_status'] == 'open' else '待核验'}"
+            for item in items[:5]
+        ) + "\n\n发布日期、截止时间和学历依据见下方来源卡。"
     found, seen = [], set()
     for name in ("read_public_page", "search_public_jobs", "search_public_web"):
         for item in evidence.get(name, {}).get("items", []):
@@ -205,7 +217,8 @@ async def run_model(server, history, message, context, skills, evidence, progres
         for step in range(10):
             if monotonic() - started > 120:
                 break
-            limits = {"read_diagnosis": 2, "search_jobs": 2, "read_public_page": 3, **dict.fromkeys(EXPORT_TOOLS, 2)}
+            limits = {"read_diagnosis": 2, "search_jobs": 2, "search_public_jobs": 2, "read_public_page": 3,
+                      **dict.fromkeys(EXPORT_TOOLS, 2)}
             available = [tool for tool in tools if used.get(tool["function"]["name"], 0) < limits.get(tool["function"]["name"], 1)]
             allowed = {tool["function"]["name"] for tool in available}
             try:
@@ -219,6 +232,10 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 waiting = is_waiting_answer(answer)
                 web_attempted = bool(WEB_TOOLS & evidence.keys())
                 if answer and not waiting and (not requires_web or web_attempted):
+                    recruitment = evidence.get("search_public_jobs") or {}
+                    if ("unavailable_count" in recruitment and not FILE_REQUEST.search(message)
+                            and not {"read_diagnosis", "compare_versions", "read_document", "prepare_interview"} & evidence.keys()):
+                        return web_summary(evidence)
                     if requires_web and not any(evidence[key].get("items") for key in WEB_TOOLS & evidence.keys()):
                         return web_summary(evidence)
                     return answer[:12000]
@@ -271,7 +288,10 @@ async def run_model(server, history, message, context, skills, evidence, progres
                         if name.startswith("search_") and previous.get("items"):
                             items = {item.get("url") or item["title"]: item
                                      for item in [*previous["items"], *payload.get("items", [])]}
-                            evidence[name] = {**payload, "status": "ok", "items": list(items.values())[-10:]}
+                            combined = list(items.values())[-10:]
+                            status = ("unverified" if name == "search_public_jobs" and "unavailable_count" in payload
+                                      and not any(item.get("recruitment_status") == "open" for item in combined) else "ok")
+                            evidence[name] = {**payload, "status": status, "items": combined}
                         elif name == "read_public_page":
                             pages = [*previous.get("items", [])]
                             if payload.get("status") == "ok":

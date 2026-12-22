@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from time import monotonic
 from typing import Annotated
@@ -29,7 +30,7 @@ from app.services.employment_model import ACTIVITY_LABELS, MODEL_SKILL, WEB_TOOL
 from app.services.employment_office import EXPORT_TOOLS, SlideData, WorksheetData, office_text, prepare_sheets, prepare_slides
 from app.services.employment_standards import review_resume
 from app.services.employment_web import fetch_public_page
-from app.services.recruitment_evidence import education_level, verify_recruitment
+from app.services.recruitment_evidence import declared_education, education_level, recruitment_window, verify_recruitment
 from app.services.external_evidence import build_external_evidence
 from app.services.interview_engine import build_interview_prep
 from app.services.job_market import list_public_jobs
@@ -170,13 +171,27 @@ def search_web(position, region, education=""):
         return {"status": "missing_position", "items": []}
     key = os.getenv("EMPLOYMENT_BRAVE_SEARCH_KEY", "").strip()
     if not key:
-        result = search_with_qwen(position, region, education=education)
-        return verify_recruitment(result["items"], position, education) if result["items"] else result
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            official = workers.submit(search_with_qwen, position, region, education=education)
+            platforms = workers.submit(search_with_qwen, position, region, education=education, platform_details=True)
+            results = [official.result(), platforms.result()]
+        if all(result["status"] in {"unconfigured", "unavailable"} for result in results):
+            return {"status": results[0]["status"], "items": []}
+        verified = verify_recruitment([item for result in results for item in result["items"]], position, education, region=region)
+        if verified["items"]:
+            return verified
+        supplementary = search_with_qwen(position, region, education=education, supplementary=True)
+        checked = verify_recruitment(supplementary["items"], position, education, region=region)
+        checked["unavailable_count"] += verified["unavailable_count"]
+        checked["closed_count"] += verified["closed_count"]
+        return checked
+    since, today = recruitment_window()
     try:
         response = requests.get(
             "https://api.search.brave.com/res/v1/web/search",
             headers={"X-Subscription-Token": key, "Accept": "application/json"},
-            params={"q": " ".join(filter(None, [position, region, education, "招聘 官网 岗位详情 任职要求"])), "count": 12},
+            params={"q": " ".join(filter(None, [position, region, education, "招聘 官网 岗位详情 任职要求"])),
+                    "count": 16, "freshness": f"{since}to{today}"},
             timeout=(5, 10),
         )
         response.raise_for_status()
@@ -187,11 +202,11 @@ def search_web(position, region, education=""):
               "snippet": re.sub(r"<[^>]+>", "", str(row.get("description", "")))[:320],
               "type": public_source_type(str(row.get("title", ""))), "checked_at": utc_now().date().isoformat()}
              for row in rows]
-    items = [item for item in items if item["url"] and useful_search_title(item["title"], position)]
-    return verify_recruitment(items, position, education)
+    items = [item for item in items if item["url"] and useful_search_title(f'{item["title"]} {item["snippet"]}', position)]
+    return verify_recruitment(items, position, education, region=region)
 
 
-def search_with_qwen(position, region, *, general=False, education=""):
+def search_with_qwen(position, region, *, general=False, education="", platform_details=False, supplementary=False):
     config = get_ai_runtime_config()
     if not config["api_key"] or config["provider"] != "openai_compatible":
         return {"status": "unconfigured", "items": []}
@@ -203,18 +218,32 @@ def search_with_qwen(position, region, *, general=False, education=""):
     host = urlsplit(config["api_url"]).netloc
     url = f"https://{host}/api/v1/services/aigc/text-generation/generation"
     headers = {"Authorization": f"Bearer {config['api_key']}", "X-DashScope-SSE": "enable"}
+    since, today = recruitment_window()
     query = f"查询以下主题的公开资料，优先政府或机构官网：{position}。只总结来源里能看到的事实。" if general else (
-        f"查询公开招聘。岗位：{position}。地区：{region or '不限'}。求职者学历：{education or '未提供'}。"
-        "优先企业官方招聘站、政府公告、学校就业网、BOSS直聘或同类招聘平台的单个岗位详情。"
-        "依据搜索到的页面，分别简要列出已披露的学历、技能和经验要求；页面未披露则写未查明，并区分一般岗位资料和在招岗位。"
-        "不要把检索片段推断为所有或多数岗位的要求。"
+        f"查找 {since} 至 {today} 期间发布的职位详情和招聘公告原文。"
+        f"岗位：{position}。地区：{region or '不限'}。求职者学历：{education or '未提供'}。"
+        "先查企业招聘官网、政府人社招聘公告、学校就业网和 BOSS 直聘 job_detail 单个岗位详情。"
+        "官方或 BOSS 岗位不足时补查其他平台的独立岗位详情。只返回可点开的具体页面，"
+        "跳过招聘汇总页、工资统计、转载、过期公告。逐条找实际公布的发布日期、报名截止时间和学历要求。"
     )
+    options = {"forced_search": True, "enable_source": True, "enable_citation": True,
+               "prepend_search_result": True, "search_strategy": "turbo" if general or platform_details else "max"}
+    if platform_details:
+        query = (f"查找{region or '不限地区'}「{position}」的单个招聘职位详情。"
+                 f"优先{today}之前最近30天，学历{education or '不限'}，可查同类实习岗位。"
+                 "优先 BOSS 直聘 job_detail，也查实习僧 intern、智联及其他平台的具体职位详情。"
+                 "提供职位的真实链接；不要招聘频道列表和薪资统计。")
+        options["assigned_site_list"] = ["zhipin.com", "shixiseng.com", "zhaopin.com", "51job.com", "liepin.com"]
+    if supplementary:
+        query = (f"搜索 {region or '不限地区'} {position} 或同类实习职位的可打开招聘详情。"
+                 f"优先近30天，{education or '学历不限'}。请返回实习僧等招聘平台上能直接查看任职要求和投递截止日期的单岗链接。")
+        options["assigned_site_list"] = ["shixiseng.com", "chinahzrc.com", "o-hr.com", "zhaopin.com"]
+        options["search_strategy"] = "turbo"
     payload = {
         "model": config["model"],
         "input": {"messages": [{"role": "user", "content": query}]},
         "parameters": {"result_format": "message", "incremental_output": True, "enable_search": True,
-                       "max_tokens": 380, "search_options": {"forced_search": True, "enable_source": True,
-                           "enable_citation": True, "prepend_search_result": True, "search_strategy": "turbo"}},
+                       "max_tokens": 380, "search_options": options},
     }
     rows = []
     synthesis = ""
@@ -231,8 +260,14 @@ def search_with_qwen(position, region, *, general=False, education=""):
                 output = frame.get("output") or {}
                 matches = (output.get("search_info") or {}).get("search_results") or []
                 if matches:
-                    rows = matches if general else [row for row in matches
-                                                    if useful_search_title(str(row.get("title") or ""), position)]
+                    if general:
+                        rows = matches
+                    else:
+                        seen = {row.get("url") or row.get("link") for row in rows}
+                        rows.extend(row for row in matches if (row.get("url") or row.get("link")) not in seen
+                                    and useful_search_title(str(row.get("title") or "") + " " + str(
+                                        row.get("snippet") or row.get("description") or row.get("summary") or ""
+                                    ), position))
                 choices = output.get("choices") or []
                 if choices:
                     delta = (choices[0].get("message") or {}).get("content")
@@ -297,10 +332,18 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
         return {"items": items[:5], "status": "ok" if sufficient else "insufficient"}
 
     @server.tool()
-    async def search_public_jobs(position: str, region: str = "", education: str = "") -> dict:
-        """查招聘原文。education 传入对话中用户明确说过的学历（如大专），未知留空。"""
-        args = (public_label(position), public_label(region, 30))
-        level = education_level(education)
+    async def search_public_jobs(position: str, region: str = "", education: str = "", original_url: str = "") -> dict:
+        """查近期招聘原文。education 传入用户明确的学历；original_url 原样传入用户给出或已搜到的单岗链接。"""
+        args = (public_label(position), public_label(region or context.get("region"), 30))
+        level = context.get("recruitment_education", "") or education_level(education)
+        if original_url and args[0]:
+            allowed_sources = sourced_urls(evidence)
+            if original_url not in allowed_sources and original_url not in context.get("provided_urls", ()):
+                return {"status": "source_not_available", "items": []}
+            return await anyio.to_thread.run_sync(partial(
+                verify_recruitment, [{"url": original_url, "title": allowed_sources.get(original_url, {}).get("title") or args[0]}],
+                args[0], level, region=args[1],
+            ))
         return await anyio.to_thread.run_sync(search_web, *args, *((level,) if level else ()))
 
     @server.tool()
@@ -797,6 +840,9 @@ async def run_turn(turn_id, attempt):
 
         effective = dict(context)
         effective["provided_urls"] = provided_urls
+        effective["recruitment_education"] = declared_education([
+            message, *(item["content"] for item in reversed(history) if item["role"] == "user"),
+        ])
         if checkpoints_enabled:
             effective["checkpoint_message_text"] = safe_text(message)
         for kind in ("position", "region"):

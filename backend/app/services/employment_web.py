@@ -2,6 +2,7 @@
 
 import http.client
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -24,8 +25,14 @@ class PageText(HTMLParser):
         self.title = ""
         self.parts = []
         self.title_open = False
+        self.published_at = set()
 
     def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            attributes = dict(attrs)
+            label = (attributes.get("property") or attributes.get("name") or attributes.get("itemprop") or "").lower()
+            if label in {"article:published_time", "datepublished", "pubdate", "publishdate", "publish_date"}:
+                self.published_at.add(attributes.get("content") or "")
         if tag in self.IGNORED:
             self.skipped.append(tag)
         if tag in self.BLOCK and not self.skipped:
@@ -46,6 +53,29 @@ class PageText(HTMLParser):
             self.title += data[:180]
         elif not self.skipped:
             self.parts.append(re.sub(r"\s+", " ", data))
+
+
+def posting_metadata(html):
+    postings = []
+    for raw in re.findall(r'<script\b[^>]*application/ld\+json[^>]*>(.*?)</script>', html, re.I | re.S):
+        try:
+            value = json.loads(raw.strip())
+        except (ValueError, RecursionError):
+            continue
+        queue = value if isinstance(value, list) else [value]
+        for entry in queue[:25]:
+            if not isinstance(entry, dict):
+                continue
+            graph = entry.get("@graph")
+            nodes = [entry, *graph[:25]] if isinstance(graph, list) else [entry]
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                kinds = node.get("@type")
+                if "JobPosting" in (kinds if isinstance(kinds, list) else [kinds]):
+                    postings.append({key: str(node[key])[:200] for key in ("title", "datePosted", "validThrough")
+                                     if isinstance(node.get(key), str)})
+    return postings[0] if len(postings) == 1 else None
 
 
 def fetch_public_page(url):
@@ -85,17 +115,16 @@ def fetch_public_page(url):
                     break
                 chunks.extend(chunk)
             raw = chunks.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
-            job_posting = False
+            posting = None
+            published_at = []
             title = host
             if response.headers.get_content_type() == "text/html":
-                job_posting = bool(re.search(
-                    r'<script\b[^>]*application/ld\+json[^>]*>[^<]*"@type"\s*:\s*"JobPosting"',
-                    raw, re.I,
-                ))
+                posting = posting_metadata(raw)
                 parser = PageText()
                 parser.feed(raw)
                 raw = "".join(parser.parts)
                 title = parser.title.strip() or host
+                published_at = sorted(parser.published_at - {""})
         finally:
             connection.close()
     except (ValueError, LookupError, OSError, http.client.HTTPException):
@@ -104,5 +133,5 @@ def fetch_public_page(url):
     if len(text) < 40:
         return {"status": "empty"}
     return {"status": "ok", "title": safe_text(title)[:180], "url": url, "text": text[:5700],
-            "job_posting": job_posting,
+            "job_posting": posting is not None, "posting": posting, "published_at": published_at,
             "truncated": len(chunks) >= BODY_LIMIT or len(text) > 5700}
