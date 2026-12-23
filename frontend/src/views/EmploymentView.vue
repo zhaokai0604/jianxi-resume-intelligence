@@ -1396,4 +1396,80 @@ onBeforeUnmount(() => {
   .employment-footer { gap: 4px 7px; font-size: 10px; padding-inline: 4px; }
   .filing-divider { display: none; }
 }
+
+/* Glass surfaces keep the reading area quiet and the controls distinct. */
+.employment-workbench {
+  --glass: rgb(255 255 255 / 76%);
+  --glass-edge: rgb(255 255 255 / 90%);
+  --glass-shadow: 0 12px 36px rgb(34 81 75 / 9%);
+  background: #edf5f2;
+}
+.employment-main {
+  background:
+    radial-gradient(ellipse at 85% 5%, rgb(174 214 203 / 35%), transparent 42%),
+    radial-gradient(ellipse at 12% 80%, rgb(193 216 239 / 28%), transparent 40%),
+    #f5f9f7;
+}
+.conversation-list {
+  background: linear-gradient(155deg, #e3f0ea, #f2f7f4 70%);
+  border-right-color: rgb(174 198 187 / 65%);
+}
+.employment-header {
+  background: var(--glass);
+  backdrop-filter: blur(16px);
+  border-bottom-color: rgb(192 213 203 / 60%);
+}
+.employment-compose, .starter-grid button, .employment-dialog {
+  background: var(--glass);
+  border-color: var(--glass-edge);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-edge);
+  backdrop-filter: blur(18px);
+}
+.employment-compose { padding: 15px; border-radius: 21px; }
+.employment-compose:focus-within {
+  border-color: #78ad9b;
+  box-shadow: var(--glass-shadow), 0 0 0 3px rgb(37 119 96 / 12%);
+}
+.starter-grid button { border-radius: 17px; }
+.starter-grid button:hover {
+  background: rgb(255 255 255 / 94%);
+  border-color: #a8cbbb;
+}
+.thread-link.router-link-exact-active, .thread-link:hover {
+  background: rgb(255 255 255 / 76%);
+  color: var(--accent);
+}
+.employment-user {
+  background: linear-gradient(135deg, #e2f2eb, #e6f0f7);
+  border-color: #d2e5dc;
+}
+.employment-button, .skill-picker, .thread-more, .new-thread,
+.starter-grid button, .thread-link, .memory-switch::after {
+  transition: background-color 180ms ease, border-color 180ms ease,
+    box-shadow 180ms ease, color 180ms ease, transform 180ms ease;
+}
+.send-button:not(:disabled):active, .new-thread:active { transform: scale(.97); }
+.memory-switch::after { transition: transform 180ms ease; }
+.employment-dialog::backdrop { background: rgb(22 45 39 / 32%); backdrop-filter: blur(4px); }
+.employment-dialog[open] { animation: dialog-appear 180ms ease-out; }
+.employment-turn { animation: message-appear 220ms ease-out; }
+@keyframes dialog-appear {
+  from { opacity: 0; transform: translateY(6px) scale(.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes message-appear {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (max-width: 760px) {
+  .employment-compose { padding: 8px; border-radius: 15px; }
+  .employment-messages { padding-inline: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .employment-workbench *, .employment-workbench *::before, .employment-workbench *::after {
+    animation-duration: .01ms !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 </style>

@@ -4632,3 +4632,42 @@ textarea {
   font-size: 11px;
   color: var(--muted, #667788);
 }
+
+/* Shared workspace surfaces and interaction feedback */
+.app-shell {
+  background: radial-gradient(ellipse at 85% 0%, #e1f0e9, transparent 42%), var(--bg);
+}
+.app-sidebar {
+  background: linear-gradient(160deg, #e4f0e9, #f2f7f4);
+  border-right-color: rgb(176 199 187 / 65%);
+}
+.workspace-topbar, .site-footer {
+  background: rgb(255 255 255 / 70%);
+  backdrop-filter: blur(16px);
+}
+.workspace-nav .side-nav a, .workspace-account, .workspace-settings,
+.workspace-home-link, .topbar-back-button {
+  transition: background-color 180ms ease, border-color 180ms ease,
+    box-shadow 180ms ease, transform 180ms ease;
+}
+.workspace-nav .side-nav a:hover, .workspace-account:hover, .workspace-settings:hover {
+  background: rgb(255 255 255 / 78%);
+  box-shadow: 0 3px 12px rgb(33 80 62 / 7%);
+}
+.workspace-home-link:active, .workspace-settings:active, .topbar-back-button:active {
+  transform: scale(.97);
+}
+.page-fade-enter-active, .page-fade-leave-active {
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+.page-fade-enter-from, .page-fade-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .page-fade-enter-active, .page-fade-leave-active,
+  .workspace-nav .side-nav a, .workspace-account, .workspace-settings,
+  .workspace-home-link, .topbar-back-button {
+    transition: none;
+  }
+}
