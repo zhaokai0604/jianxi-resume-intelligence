@@ -108,10 +108,12 @@ def model_agent_enabled():
 
 def model_completion(config, messages, tools):
     try:
+        body = {"model": config["model"], "messages": messages, "enable_thinking": False, "max_tokens": 2000}
+        if tools:
+            body.update(tools=tools, tool_choice="auto")
         response = get_ai_session().post(
             config["api_url"], headers={"Authorization": f"Bearer {config['api_key']}"},
-            json={"model": config["model"], "messages": messages, "tools": tools,
-                  "tool_choice": "auto", "enable_thinking": False, "max_tokens": 2000},
+            json=body,
             timeout=(6, 22),
         )
         response.raise_for_status()
@@ -283,7 +285,18 @@ async def run_model(server, history, message, context, skills, evidence, progres
                     if requires_web and not orientation and not any(evidence[key].get("items") for key in WEB_TOOLS & evidence.keys()):
                         return web_summary(evidence)
                     if mixed_recruitment and "search_public_jobs" in evidence:
-                        return answer[:10000] + "\n\n**招聘原文核验**\n\n" + web_summary(evidence)
+                        guidance_messages = [
+                            {"role": "system", "content": "你是小智。只回答用户的就业方向咨询，说明常见岗位任务和入门准备。不要描述招聘市场热度、薪资、具体公司或当前在招情况。"},
+                            {"role": "user", "content": safe_text(message)},
+                        ]
+                        try:
+                            guidance = await anyio.to_thread.run_sync(model_completion, config, guidance_messages, [])
+                            direction = user_answer(guidance.get("content") or "")
+                        except ModelUnavailable:
+                            direction = ""
+                        if not direction or is_waiting_answer(direction):
+                            direction = "就业方向建议可根据你的技能和实训经历继续细化。"
+                        return direction[:10000] + "\n\n**招聘原文核验**\n\n" + web_summary(evidence)
                     return answer[:12000]
                 if repairs < 2:
                     repairs += 1
