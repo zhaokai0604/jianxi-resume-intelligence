@@ -351,7 +351,7 @@ def test_career_orientation_is_not_a_live_vacancy_search(client, monkeypatch):
     turns = client.get(path).json()["turns"]
     assert turns[0]["status"] == "complete" and "数据处理" in turns[0]["answer"]
     assert "search_public_jobs" not in turns[0]["evidence"]
-    assert turns[1]["status"] == "complete" and "无法确认" in turns[1]["answer"]
+    assert turns[1]["status"] == "complete" and "没有核实到" in turns[1]["answer"]
     assert searches == ["数据标注"]
 
 
@@ -394,7 +394,7 @@ def test_recruitment_link_requires_verified_posting(client, monkeypatch):
                                              "text": f"核对招聘原文的学历和截止时间：{url}"}).status_code == 202
     turn = client.get(path).json()["turns"][-1]
     assert checked == [url]
-    assert "无法确认" in turn["answer"]
+    assert "没有核实到" in turn["answer"]
 
 
 def test_conversation_persistence_mcp_and_account_boundary(client, monkeypatch):
