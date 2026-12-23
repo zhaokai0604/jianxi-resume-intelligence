@@ -184,6 +184,7 @@ def search_web(position, region, education=""):
         checked = verify_recruitment(supplementary["items"], position, education, region=region)
         checked["unavailable_count"] += verified["unavailable_count"]
         checked["closed_count"] += verified["closed_count"]
+        checked["education_mismatch_count"] = checked.get("education_mismatch_count", 0) + verified.get("education_mismatch_count", 0)
         return checked
     since, today = recruitment_window()
     try:

@@ -27,6 +27,11 @@ LIVE_RECRUITMENT = re.compile(
     r"在招|招聘|招什么|招人|招募|校招|社招|网申|招聘简章|公司简章|岗位原文|职位详情"
     r"|(?:找|查|搜|推荐|发).{0,12}(?:公司名单|招聘信息|可投岗位|招聘链接)|https?://"
 )
+RECRUITMENT_LOOKUP = re.compile(
+    r"(?:查|搜|找|推荐|发|核对|核实|看看).{0,24}(?:招聘简章|公司简章|招聘信息|招聘原文|在招岗位|招聘岗位|招聘链接|可投岗位)"
+    r"|(?:最近|近期|最新|目前|现在).{0,16}(?:在招|招什么|招人)"
+    r"|(?:哪家|哪些|几家).{0,12}公司.{0,12}(?:在招|招人|招聘|简章)"
+)
 FILE_REQUEST = re.compile(r"下载|导出|生成.{0,12}(?:文件|文档|报告|清单)|做成(?:.{0,10}文件|文档|报告|表格)|Word|Excel|PPT|PowerPoint|幻灯片|\.(?:docx|xlsx|pptx)", re.I)
 WAITING_ANSWER = re.compile(r"(?:^|[。！？\n])\s*[*「“]*(?:我(?:现在|这就|会)?|小智)?(?:正(?:在)?|为你|为您|接下来|马上|请稍等|请稍候|稍等|稍候|等我|待我)(?:为你|为您)?[^。！？\n]{0,28}(?:查(?:询|找|看)|搜(?:索|集)|检索|读取|整理|核实|稍候|稍等)|^\s*(?:请)?稍(?:等|候)")
 INTERNAL_LINE = re.compile(r"^\s*(?:[-*#•]\s*)*(?:模型配置|系统提示词|调试(?:信息|日志)|测试(?:日志|配置|环境)|(?:MCP|API)\s*(?:密钥|配置|端点|地址)|(?:api_key|tool_calls|reasoning_content|temperature|max_tokens|enable_thinking|base_url))\s*\*{0,2}\s*[:：]", re.I)
@@ -134,16 +139,32 @@ def is_waiting_answer(answer):
 
 def web_summary(evidence):
     recruitment = evidence.get("search_public_jobs") or {}
+    if recruitment.get("status") in {"unavailable", "unconfigured", "tool_failed", "source_not_available"}:
+        return "招聘资料查询暂时未完成，无法确认当前在招状态。可以稍后重试，或提供岗位原文链接核对。"
     if "unavailable_count" in recruitment:
         items = recruitment.get("items", [])
         if not items:
-            return "本次没有找到能打开并核对的岗位原文。无法确认符合条件的近期在招岗位。"
+            reasons = []
+            if recruitment.get("closed_count"):
+                reasons.append(f"已过滤 {recruitment['closed_count']} 条截止岗位")
+            if recruitment.get("education_mismatch_count"):
+                reasons.append(f"已过滤 {recruitment['education_mismatch_count']} 条学历不符岗位")
+            if recruitment.get("unavailable_count"):
+                reasons.append(f"{recruitment['unavailable_count']} 条原文无法打开")
+            detail = "本次核验中，" + "，".join(reasons) + "。" if reasons else ""
+            return detail + "没有核实到符合条件的近期在招岗位。可以调整城市、岗位名称或提供招聘链接继续核对。"
         confirmed = any(item["recruitment_status"] == "open" for item in items)
         lead = "下面是能打开核对的招聘原文。" if confirmed else "本次没有核实到符合条件的近期在招岗位。以下原文可以打开，在招状态待核验。"
-        return lead + "\n\n" + "\n".join(
-            f"- {item['title']} · {'已核验在招' if item['recruitment_status'] == 'open' else '待核验'}"
-            for item in items[:5]
-        ) + "\n\n发布日期、截止时间和学历依据见下方来源卡。"
+        entries = []
+        for item in items[:5]:
+            status = "已核验在招" if item.get("recruitment_status") == "open" else "待核验"
+            education = item.get("education_quote") or "未核实"
+            if item.get("verification") == "education_match":
+                education += "（与所述学历层次符合）"
+            entries.append(f"- {user_answer(item.get('title', '岗位原文'))} · {status}\n"
+                           f"  发布 {item.get('published_at') or '未核实'}，"
+                           f"截止 {item.get('application_deadline') or '未核实'}，学历 {user_answer(education)}")
+        return lead + "\n\n" + "\n".join(entries) + "\n\n点击下方来源卡核对原文。"
     found, seen = [], set()
     for name in ("read_public_page", "search_public_jobs", "search_public_web"):
         for item in evidence.get(name, {}).get("items", []):
@@ -192,12 +213,13 @@ async def run_model(server, history, message, context, skills, evidence, progres
     if not config["api_key"] or not MODEL_URL.fullmatch(config["api_url"]):
         raise ModelUnavailable("小智暂时不可用，请稍后重试。")
     web_enabled = context.get("web_enabled", True)
+    recruitment_lookup = bool(RECRUITMENT_LOOKUP.search(message))
     needs_lookup = WEB_REQUEST.search(message) or (
         re.fullmatch(r"\s*(?:搜|查)(?:好|到|完)(?:了)?(?:吗|没|没有)?[？?。！!\s]*", message)
         and any(WEB_REQUEST.search(value["content"]) for value in history[-4:] if value["role"] == "user")
     )
     requires_web = bool(web_enabled and not re.search(r"不(?:用|要|必)(?:联网|上网)", message) and (
-        context.get("preferred_skill") == "public-research" or needs_lookup
+        context.get("preferred_skill") == "public-research" or needs_lookup or recruitment_lookup
     ))
     web_answer_only = requires_web and not FILE_REQUEST.search(message)
     orientation = bool(CAREER_ORIENTATION.search(message))
@@ -215,6 +237,9 @@ async def run_model(server, history, message, context, skills, evidence, progres
                      "已恢复的求职进度": {key: context["checkpoint_applied"][key] for key in ("position", "version_no", "progress")}
                      if context.get("checkpoint_applied") else None,
                      "skills": catalog}, ensure_ascii=False)}]
+    mixed_recruitment = bool(orientation and recruitment_lookup and web_enabled and not FILE_REQUEST.search(message))
+    if mixed_recruitment:
+        messages[0]["content"] += "\n本轮同时询问就业方向和招聘。请给出方向与准备建议，招聘原文核验结果由平台在答复后单独列出。"
     messages.extend(history)
     if prior_review:
         messages.append({"role": "user", "content": "补充资料：同一份简历上一次 MCP 诊断的证据状态。"
@@ -249,7 +274,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 answer = user_answer(response.get("content") or "")
                 waiting = is_waiting_answer(answer)
                 web_attempted = bool(WEB_TOOLS & evidence.keys())
-                recruitment_needed = recruitment_link and "search_public_jobs" not in evidence
+                recruitment_needed = (recruitment_link or (web_enabled and recruitment_lookup)) and "search_public_jobs" not in evidence
                 if answer and not waiting and not recruitment_needed and (not requires_web or web_attempted):
                     recruitment = evidence.get("search_public_jobs") or {}
                     if ("unavailable_count" in recruitment and not orientation and not FILE_REQUEST.search(message)
@@ -257,11 +282,13 @@ async def run_model(server, history, message, context, skills, evidence, progres
                         return web_summary(evidence)
                     if requires_web and not orientation and not any(evidence[key].get("items") for key in WEB_TOOLS & evidence.keys()):
                         return web_summary(evidence)
+                    if mixed_recruitment and "search_public_jobs" in evidence:
+                        return answer[:10000] + "\n\n**招聘原文核验**\n\n" + web_summary(evidence)
                     return answer[:12000]
                 if repairs < 2:
                     repairs += 1
                     messages.append({"role": "user", "content": (
-                        "请使用招聘原文核验能力，传入我提供的招聘链接，再根据核验结果回答。"
+                        "请核验招聘原文，保留我提供的岗位、城市和学历条件，再根据结果回答。"
                         if recruitment_needed else
                         "请先根据我的问题使用可用的公开查询能力进行实际查找，再返回结论。"
                         if requires_web and not web_attempted else

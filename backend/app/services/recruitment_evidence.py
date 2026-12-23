@@ -233,4 +233,5 @@ def verify_recruitment(items, position, education, *, region="", now=None):
             else "unverified" if eligible else "empty",
             "items": eligible[:6], "candidate_education": education,
             "unavailable_count": sum(item["page_status"] == "unavailable" for item in checked),
-            "closed_count": sum(item["verification"] == "closed" for item in checked)}
+            "closed_count": sum(item["verification"] == "closed" for item in checked),
+            "education_mismatch_count": sum(item["verification"] == "education_mismatch" for item in checked)}
