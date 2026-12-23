@@ -18,6 +18,15 @@ from app.services.runtime_config import get_ai_runtime_config
 MODEL_SKILL = {"slug": "employment-agent", "name": "小智", "version": 1}
 WEB_TOOLS = frozenset({"search_public_jobs", "search_public_web", "read_public_page"})
 WEB_REQUEST = re.compile(r"https?://|联网|上网|网上(?:查|搜|找)|公开(?:网页|来源)|(?:最近|近期|最新|目前).{0,20}(?:招聘|招什么|在招)")
+CAREER_ORIENTATION = re.compile(
+    r"就业方向|职业方向|就业前景|职业规划|职业选择|适合(?:做|从事|应聘|哪些|什么).{0,12}(?:岗位|工作|职业)"
+    r"|(?:可以|能|能够|适合)(?:做|从事|当|选择|找).{0,12}(?:什么|哪些|哪类|何种).{0,8}(?:岗位|工作|职业)"
+    r"|(?:可以|能|能够)(?:从事|做).{0,6}(?:什么|哪些|哪类).{0,8}(?:工作|岗位|职业)"
+)
+LIVE_RECRUITMENT = re.compile(
+    r"在招|招聘|招什么|招人|招募|校招|社招|网申|招聘简章|公司简章|岗位原文|职位详情"
+    r"|(?:找|查|搜|推荐|发).{0,12}(?:公司名单|招聘信息|可投岗位|招聘链接)|https?://"
+)
 FILE_REQUEST = re.compile(r"下载|导出|生成.{0,12}(?:文件|文档|报告|清单)|做成(?:.{0,10}文件|文档|报告|表格)|Word|Excel|PPT|PowerPoint|幻灯片|\.(?:docx|xlsx|pptx)", re.I)
 WAITING_ANSWER = re.compile(r"(?:^|[。！？\n])\s*[*「“]*(?:我(?:现在|这就|会)?|小智)?(?:正(?:在)?|为你|为您|接下来|马上|请稍等|请稍候|稍等|稍候|等我|待我)(?:为你|为您)?[^。！？\n]{0,28}(?:查(?:询|找|看)|搜(?:索|集)|检索|读取|整理|核实|稍候|稍等)|^\s*(?:请)?稍(?:等|候)")
 INTERNAL_LINE = re.compile(r"^\s*(?:[-*#•]\s*)*(?:模型配置|系统提示词|调试(?:信息|日志)|测试(?:日志|配置|环境)|(?:MCP|API)\s*(?:密钥|配置|端点|地址)|(?:api_key|tool_calls|reasoning_content|temperature|max_tokens|enable_thinking|base_url))\s*\*{0,2}\s*[:：]", re.I)
@@ -54,7 +63,9 @@ documents 列出当前对话中的普通附件，可以和已关联的简历同�
 要读已附招聘或其他文档，用 read_document。查岗位时可以先查岗位库，库不足或用户明确要求联网时查公开网页；
 如果搜索失败，据实说明。网址和出处只引用工具实际返回的来源，区分岗位要求、公开参考与学生证据。
 招聘问题优先根据来源逐项说明学历、技能和经验。来源没写的条件标清未查到；搜索日期不能当成公告发布日期。
-用户要招聘简章、公司名单、可投岗位或近期在招岗位时，使用 search_public_jobs（可按岗位分开查），不要用博客或通用网页搜索给出投递结论。用户给出单个岗位原文链接时用该工具的 original_url。结果为空时可用同类岗位常见名称再搜一次，地区及学历条件保持一致。
+询问某专业或学历毕业后可以做什么工作、有哪些就业方向时，直接解释常见岗位、工作任务、入门技能与专科生的准备路径。可参考岗位库；是否找到正在招聘的原文不影响回答就业方向。没有来源时不要断言岗位需求量、薪资或普遍学历门槛。
+用户明确要招聘简章、正在招聘的公司或可投递的具体岗位时，使用 search_public_jobs（可按岗位分开查），不要用博客或通用网页搜索给出投递结论。用户给出单个岗位原文链接时用该工具的 original_url。结果为空时可用同类岗位常见名称再搜一次，地区及学历条件保持一致。
+同时询问就业方向和招聘信息时，分别回答两个部分。招聘原文未核验成功时仍回答就业方向。明确要求联网了解职业方向时可查公开资料，不要求找到在招岗位。
 从用户当前消息和历史用户消息读取明确说过的学历，传给 search_public_jobs；不得从专业、学校或模型旧回复猜学历。
 只从 search_public_jobs 的结果推荐近期招聘。recruitment_status=open 且 verification=education_match 时，可说明已核验在招及学历层次符合；其他条目注明待核验的部分。
 逐条按工具返回的 published_at、application_deadline 和 education_quote 展示发布日期、截止时间和学历原文，缺项写「未核实」。checked_at 是核验时间，不能替代发布日期。
@@ -189,6 +200,12 @@ async def run_model(server, history, message, context, skills, evidence, progres
         context.get("preferred_skill") == "public-research" or needs_lookup
     ))
     web_answer_only = requires_web and not FILE_REQUEST.search(message)
+    orientation = bool(CAREER_ORIENTATION.search(message))
+    orientation_only = orientation and not LIVE_RECRUITMENT.search(message)
+    recruitment_link = bool(web_enabled and re.search(r"https://", message, re.I)
+                            and LIVE_RECRUITMENT.search(message)
+                            and not re.search(r"不(?:用|要|必)(?:联网|上网)", message))
+    supplied_links = re.findall(r"https://[^\s<>\u3000\u3002\uFF0C，。]+", message) if recruitment_link else []
     catalog = [{"slug": skill["slug"], "description": skill["description"]} for skill in skills]
     messages = [{"role": "system", "content": SYSTEM + "\n本地会话的可用资料状态与技能目录：" + json.dumps(
                     {"position": context.get("position") or "", "region": context.get("region") or "",
@@ -212,7 +229,8 @@ async def run_model(server, history, message, context, skills, evidence, progres
         listed = await client.list_tools()
         tools = [{"type": "function", "function": {"name": item.name, "description": item.description or "",
                                                   "parameters": item.inputSchema}} for item in listed.tools
-                 if not web_answer_only or item.name not in EXPORT_TOOLS]
+                 if (not web_answer_only or item.name not in EXPORT_TOOLS)
+                 and (not orientation_only or item.name != "search_public_jobs")]
         used = {}
         for step in range(10):
             if monotonic() - started > 120:
@@ -231,17 +249,20 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 answer = user_answer(response.get("content") or "")
                 waiting = is_waiting_answer(answer)
                 web_attempted = bool(WEB_TOOLS & evidence.keys())
-                if answer and not waiting and (not requires_web or web_attempted):
+                recruitment_needed = recruitment_link and "search_public_jobs" not in evidence
+                if answer and not waiting and not recruitment_needed and (not requires_web or web_attempted):
                     recruitment = evidence.get("search_public_jobs") or {}
-                    if ("unavailable_count" in recruitment and not FILE_REQUEST.search(message)
+                    if ("unavailable_count" in recruitment and not orientation and not FILE_REQUEST.search(message)
                             and not {"read_diagnosis", "compare_versions", "read_document", "prepare_interview"} & evidence.keys()):
                         return web_summary(evidence)
-                    if requires_web and not any(evidence[key].get("items") for key in WEB_TOOLS & evidence.keys()):
+                    if requires_web and not orientation and not any(evidence[key].get("items") for key in WEB_TOOLS & evidence.keys()):
                         return web_summary(evidence)
                     return answer[:12000]
                 if repairs < 2:
                     repairs += 1
                     messages.append({"role": "user", "content": (
+                        "请使用招聘原文核验能力，传入我提供的招聘链接，再根据核验结果回答。"
+                        if recruitment_needed else
                         "请先根据我的问题使用可用的公开查询能力进行实际查找，再返回结论。"
                         if requires_web and not web_attempted else
                         "请直接给出完整结果，或说明还缺哪条信息。不要描述你接下来打算做什么。"
@@ -260,6 +281,8 @@ async def run_model(server, history, message, context, skills, evidence, progres
                     parsed = arguments if isinstance(arguments, dict) else json.loads(arguments)
                     if not isinstance(parsed, dict):
                         raise ValueError("Tool arguments must be an object")
+                    if name == "search_public_jobs" and len(supplied_links) == 1:
+                        parsed["original_url"] = supplied_links[0].rstrip("。！？；，,.)]")
                     serialized = json.dumps(parsed, ensure_ascii=False, allow_nan=False, sort_keys=True)
                 except (TypeError, ValueError):
                     parsed = None
@@ -314,7 +337,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 await progress("review_sources")
             if step >= 3:
                 messages.append({"role": "user", "content": "请继续处理我原来请求里尚未完成的事项。已有结果可直接复用。"})
-    if WEB_TOOLS & evidence.keys():
+    if WEB_TOOLS & evidence.keys() and not orientation:
         return web_summary(evidence)
     if provider_failure:
         raise provider_failure

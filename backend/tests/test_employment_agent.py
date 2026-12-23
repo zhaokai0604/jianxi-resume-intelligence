@@ -316,6 +316,87 @@ def test_web_search_returns_results_after_progress_and_can_be_disabled(client, m
     assert len(calls) == 1
 
 
+def test_career_orientation_is_not_a_live_vacancy_search(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+    searches = []
+
+    def search(position, region, *args):
+        searches.append(position)
+        return {"status": "unverified", "items": [], "unavailable_count": 2}
+
+    monkeypatch.setattr(employment_agent, "search_web", search)
+
+    def completion(config, messages, tools):
+        names = {tool["function"]["name"] for tool in tools}
+        question = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+        if "近30天" in question:
+            assert "search_public_jobs" in names
+            if messages[-1]["role"] != "tool":
+                return {"tool_calls": [{"id": "jobs", "type": "function", "function": {
+                    "name": "search_public_jobs", "arguments": dumps({"position": "数据标注", "region": "杭州"})}}]}
+            return {"content": "暂无核实结果。"}
+        assert "search_public_jobs" not in names
+        return {"content": "可以考虑数据处理、数据标注和数据运维助理，分别准备 SQL、标注规范和 Linux。"}
+
+    monkeypatch.setattr(employment_model, "model_completion", completion)
+    path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
+    for question in ("我是大数据技术专业，大专毕业后可以从事什么岗位的工作",
+                     "帮我查杭州近30天的数据标注招聘"):
+        assert client.post(f"{path}/turns", json={"request_key": str(uuid4()), "text": question}).status_code == 202
+    turns = client.get(path).json()["turns"]
+    assert turns[0]["status"] == "complete" and "数据处理" in turns[0]["answer"]
+    assert "search_public_jobs" not in turns[0]["evidence"]
+    assert turns[1]["status"] == "complete" and "无法确认" in turns[1]["answer"]
+    assert searches == ["数据标注"]
+
+
+def test_career_and_recruitment_can_be_asked_together():
+    question = "大数据专业可以从事什么岗位的工作，顺便查近期招聘"
+    assert employment_model.CAREER_ORIENTATION.search(question)
+    assert employment_model.LIVE_RECRUITMENT.search(question)
+
+
+def test_recruitment_link_requires_verified_posting(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+    url = "https://example.org/jobs/123"
+    checked = []
+    monkeypatch.setattr(employment_agent, "fetch_public_page", lambda _: {
+        "status": "ok", "title": "岗位页面", "url": url, "text": "岗位页面"})
+
+    def verify(items, position, education, **kwargs):
+        checked.extend(item["url"] for item in items)
+        return {"status": "empty", "items": [], "unavailable_count": 1}
+
+    monkeypatch.setattr(employment_agent, "verify_recruitment", verify)
+    calls = iter(("read_public_page", "answer", "search_public_jobs", "answer"))
+
+    def completion(config, messages, tools):
+        name = next(calls)
+        if name == "answer":
+            return {"content": "招聘已确认。"}
+        args = {"url": url} if name == "read_public_page" else {"position": "数据标注"}
+        return {"tool_calls": [{"id": name, "type": "function", "function": {
+            "name": name, "arguments": dumps(args)}}]}
+
+    monkeypatch.setattr(employment_model, "model_completion", completion)
+    path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
+    assert client.post(f"{path}/turns", json={"request_key": str(uuid4()),
+                                             "text": f"核对招聘原文的学历和截止时间：{url}"}).status_code == 202
+    turn = client.get(path).json()["turns"][-1]
+    assert checked == [url]
+    assert "无法确认" in turn["answer"]
+
+
 def test_conversation_persistence_mcp_and_account_boundary(client, monkeypatch):
     login(client)
     seen = []
