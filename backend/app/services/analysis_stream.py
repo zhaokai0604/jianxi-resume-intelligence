@@ -127,10 +127,12 @@ def iter_live_analysis_and_persist(record_id: int) -> Iterator[str]:
     from app.api.platform import apply_pipeline_result_to_record, get_source_resume_file
 
     with _live_lock:
-        if record_id in _live_running:
-            yield _event("stream_error", {"message": "该分析已在流式处理中，请勿重复连接。"})
-            return
-        _live_running.add(record_id)
+        already_running = record_id in _live_running
+        if not already_running:
+            _live_running.add(record_id)
+    if already_running:
+        yield _event("stream_error", {"message": "该分析已在流式处理中，请勿重复连接。"})
+        return
 
     pipeline_worker_started = False
     try:

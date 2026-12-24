@@ -85,16 +85,28 @@ def test_live_worker_persists_after_stream_disconnect(client: TestClient, monkey
     monkeypatch.setattr(analysis_stream, "run_analysis_pipeline", delayed)
     stream = analysis_stream.iter_live_analysis_and_persist(record_id)
     assert "event: step" in next(stream)
-    stream.close()
-    release.set()
-    for _ in range(100):
-        with SessionLocal() as db:
-            record = db.get(AnalysisRecord, record_id)
-            status = record.status
-        if status != "processing":
-            break
-        time.sleep(0.05)
-    assert status == ("failed" if fail else "success")
+    duplicate = analysis_stream.iter_live_analysis_and_persist(record_id)
+    try:
+        assert "event: stream_error" in next(duplicate)
+        assert analysis_stream._live_lock.acquire(blocking=False)
+        analysis_stream._live_lock.release()
+        stream.close()
+        release.set()
+        for _ in range(100):
+            with SessionLocal() as db:
+                record = db.get(AnalysisRecord, record_id)
+                status = record.status
+                error = record.error_message
+            if status != "processing":
+                break
+            time.sleep(0.05)
+        assert status == ("failed" if fail else "success")
+        if fail:
+            assert error == "非简历文档"
+    finally:
+        duplicate.close()
+        stream.close()
+        release.set()
 
 
 def _register(client: TestClient, username: str = "live_stream_user") -> None:
