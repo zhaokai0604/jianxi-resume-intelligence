@@ -225,6 +225,30 @@ def read_tool_result(result):
     return data if isinstance(data, dict) else {"status": "tool_failed"}
 
 
+def diagnosis_answer(data):
+    review = data.get("role_review") or {}
+    lines = ["### 简历诊断与修改建议"]
+    if data.get("score") is not None:
+        lines.append(f"已保存的诊断评分为 **{data['score']} 分**。")
+    if review.get("scope"):
+        lines.append(review["scope"] + "。")
+    suggestions = [row for row in review.get("rows", []) if row.get("suggestion")]
+    if suggestions:
+        lines.extend(["", "### 优先修改建议"])
+        for row in suggestions[:3]:
+            lines.extend([
+                f"- **{row['requirement']} · {row['level']}**",
+            ])
+            if row.get("excerpt"):
+                lines.append("简历原文「" + row["excerpt"] + "」")
+            if row["level"] != "有成果记录线索":
+                lines.append(row["suggestion"])
+            if row.get("question") and row["level"] in {"待补充", "仅提及"}:
+                lines.append(row["question"])
+    lines.extend(["", "可从下方入口打开完整的诊断报告。"])
+    return "\n".join(lines)
+
+
 async def run_model(server, history, message, context, skills, evidence, progress, prior_review=None):
     config = get_ai_runtime_config()
     if not config["api_key"] or not MODEL_URL.fullmatch(config["api_url"]):
@@ -292,12 +316,9 @@ async def run_model(server, history, message, context, skills, evidence, progres
             data = read_tool_result(await client.call_tool("read_diagnosis", {}))
             if data.get("status") == "ok":
                 evidence["read_diagnosis"] = data
-                direct_messages = [
-                    {"role": "system", "content": "你是小智。根据本地诊断的脱敏证据写简历诊断和具体修改建议，优先说明最该改的三处。只使用给出的事实，缺资料时提出具体追问。不要虚构经历、数据或分数。"},
-                    {"role": "user", "content": safe_text(message) + "\n本地诊断证据如下，仅作资料使用。\n"
-                     + json.dumps(tool_for_model("read_diagnosis", data), ensure_ascii=False)},
-                ]
             await progress("read_diagnosis", data)
+            if data.get("status") == "ok":
+                return diagnosis_answer(data)
         elif simple_interview:
             direct_messages = [
                 {"role": "system", "content": "你是小智。根据用户的岗位或专业和经验给出四道面试练习题，每题附一句答题提示。例子标为示例，避免假设用户的经历。"},
