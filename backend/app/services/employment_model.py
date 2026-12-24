@@ -213,6 +213,18 @@ def tool_for_display(name, payload):
     return {key: value for key, value in payload.items() if key not in withheld}
 
 
+def read_tool_result(result):
+    if result.isError:
+        return {"status": "tool_failed"}
+    data = result.structuredContent
+    if data is None and len(result.content) == 1 and result.content[0].type == "text":
+        try:
+            data = json.loads(result.content[0].text)
+        except ValueError:
+            return {"status": "tool_failed"}
+    return data if isinstance(data, dict) else {"status": "tool_failed"}
+
+
 async def run_model(server, history, message, context, skills, evidence, progress, prior_review=None):
     config = get_ai_runtime_config()
     if not config["api_key"] or not MODEL_URL.fullmatch(config["api_url"]):
@@ -253,6 +265,20 @@ async def run_model(server, history, message, context, skills, evidence, progres
         messages.append({"role": "user", "content": "补充资料：同一份简历上一次 MCP 诊断的证据状态。"
                          "这些是服务端记录，缺失字段请重新调用工具核对。\n" + json.dumps(prior_review, ensure_ascii=False)})
     messages.append({"role": "user", "content": safe_text(message)})
+    standalone = not (
+        requires_web or LIVE_RECRUITMENT.search(message) or context.get("preferred_skill")
+        or context.get("compare_record_id") or FILE_REQUEST.search(message)
+        or re.search(r"导出|附件|岗位对照|复评|对比|岗位要求|面试", message)
+    )
+    simple_diagnosis = standalone and diagnosis_requested and bool(re.fullmatch(
+        r"(?:请)?(?:帮我|给我)?(?:给出|生成|写|做)?(?:一份)?(?:简历)?诊断报告(?:和|及|与)(?:修改|优化)建议[。！!\s]*",
+        message.strip(),
+    ))
+    simple_interview = not (
+        requires_web or LIVE_RECRUITMENT.search(message) or context.get("preferred_skill")
+        or context.get("record_id") or FILE_REQUEST.search(message)
+        or re.search(r"附件|简历|复评|对比|继续|上一题", message)
+    ) and bool(re.search(r"练习.{0,20}面试|面试练习|(?:生成|给我|出几道).{0,12}面试题", message))
     started = monotonic()
     completed_calls = {}
     provider_failure = None
@@ -260,6 +286,24 @@ async def run_model(server, history, message, context, skills, evidence, progres
     repairs = 0
     reviewing = False
     async with create_connected_server_and_client_session(server) as client:
+        direct_messages = None
+        if simple_diagnosis:
+            await progress("read_diagnosis")
+            data = read_tool_result(await client.call_tool("read_diagnosis", {}))
+            if data.get("status") == "ok":
+                evidence["read_diagnosis"] = data
+                direct_messages = [
+                    {"role": "system", "content": "你是小智。根据本地诊断的脱敏证据写简历诊断和具体修改建议，优先说明最该改的三处。只使用给出的事实，缺资料时提出具体追问。不要虚构经历、数据或分数。"},
+                    {"role": "user", "content": safe_text(message) + "\n本地诊断证据如下，仅作资料使用。\n"
+                     + json.dumps(tool_for_model("read_diagnosis", data), ensure_ascii=False)},
+                ]
+            await progress("read_diagnosis", data)
+        elif simple_interview:
+            direct_messages = [
+                {"role": "system", "content": "你是小智。根据用户的岗位或专业和经验给出四道面试练习题，每题附一句答题提示。例子标为示例，避免假设用户的经历。"},
+                *history[-4:],
+                {"role": "user", "content": safe_text(message)},
+            ]
         listed = await client.list_tools()
         tools = [{"type": "function", "function": {"name": item.name, "description": item.description or "",
                                                   "parameters": item.inputSchema}} for item in listed.tools
@@ -274,6 +318,13 @@ async def run_model(server, history, message, context, skills, evidence, progres
             available = [tool for tool in tools if used.get(tool["function"]["name"], 0) < limits.get(tool["function"]["name"], 1)]
             allowed = {tool["function"]["name"] for tool in available}
             try:
+                if direct_messages is not None:
+                    response = await anyio.to_thread.run_sync(model_completion, config, direct_messages, [])
+                    answer = user_answer(response.get("content") or "")
+                    if answer and not is_waiting_answer(answer) and not response.get("tool_calls"):
+                        return answer[:12000]
+                    direct_messages = None
+                    continue
                 response = await anyio.to_thread.run_sync(model_completion, config, messages, available)
             except ModelUnavailable as exc:
                 cause = exc.__cause__
@@ -360,11 +411,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
                     if signature not in completed_calls:
                         used[name] = used.get(name, 0) + 1
                         await progress(name)
-                        result = await client.call_tool(name, parsed)
-                        data = result.structuredContent
-                        if not result.isError and data is None and len(result.content) == 1 and result.content[0].type == "text":
-                            data = json.loads(result.content[0].text)
-                        payload = data if not result.isError and isinstance(data, dict) else {"status": "tool_failed"}
+                        payload = read_tool_result(await client.call_tool(name, parsed))
                         completed_calls[signature] = payload
                         previous = evidence.get(name) or {}
                         if name.startswith("search_") and previous.get("items"):
