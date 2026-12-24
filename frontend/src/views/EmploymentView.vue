@@ -314,6 +314,18 @@ function editCheckpoint(entry) {
   checkpointDraft.value = { id: entry.id, position: entry.position, progress: entry.progress, record_id: entry.record_id }
 }
 
+function scheduleThreadRefresh(id, generation, delay = 900) {
+  clearTimeout(pollTimer)
+  pollTimer = setTimeout(async () => {
+    if (generation !== requestGeneration) return
+    try {
+      await refreshThread(id, generation)
+    } catch {
+      if (generation === requestGeneration) scheduleThreadRefresh(id, generation, Math.min(delay * 2, 8000))
+    }
+  }, delay)
+}
+
 async function refreshThread(id, generation, initial = false) {
   const thread = await employmentApi.detail(id)
   if (generation !== requestGeneration) return
@@ -324,14 +336,7 @@ async function refreshThread(id, generation, initial = false) {
   current.value = thread
   if (initial) restoreSettings(thread)
   if (lastTurn?.status === 'pending') {
-    clearTimeout(pollTimer)
-    pollTimer = setTimeout(async () => {
-      try {
-        await refreshThread(id, generation)
-      } catch (error) {
-        if (generation === requestGeneration) showError(error)
-      }
-    }, 900)
+    scheduleThreadRefresh(id, generation)
   } else if (lastTurn?.context?.position) {
     const sentPosition = submittedPosition?.id === id ? submittedPosition.position : previousPosition
     if (!position.value || position.value === sentPosition) position.value = lastTurn.context.position
@@ -418,13 +423,21 @@ async function send() {
       attemptConversation = id
     }
     submittedPosition = { id, position: context.position, recordId: context.record_id }
-    await employmentApi.send(id, { ...context, request_key: attemptPayload.key })
+    const accepted = await employmentApi.send(id, { ...context, request_key: attemptPayload.key })
     attemptPayload = null
     if (generation !== requestGeneration) return
+    if (current.value?.id === id && !current.value.turns.some((turn) => turn.id === accepted.id)) {
+      current.value.turns.push(accepted)
+    }
     draft.value = ''
     documentFiles.value = []
     documentConfirmed.value = false
-    await Promise.all([refreshThread(id, generation), refreshSidebar()])
+    await Promise.all([
+      refreshThread(id, generation).catch(() => {
+        if (generation === requestGeneration) scheduleThreadRefresh(id, generation)
+      }),
+      refreshSidebar().catch(() => {}),
+    ])
   } catch (error) {
     showError(error)
   } finally {
@@ -497,8 +510,13 @@ async function retry(turnId) {
   busy.value = true
   notice.value = ''
   try {
-    await employmentApi.retry(id, turnId)
-    await refreshThread(id, generation)
+    const accepted = await employmentApi.retry(id, turnId)
+    if (generation !== requestGeneration) return
+    const index = current.value.turns.findIndex((turn) => turn.id === turnId)
+    if (index !== -1) current.value.turns.splice(index, 1, accepted)
+    await refreshThread(id, generation).catch(() => {
+      if (generation === requestGeneration) scheduleThreadRefresh(id, generation)
+    })
   } catch (error) {
     showError(error)
   } finally {

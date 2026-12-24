@@ -78,6 +78,9 @@ documents 列出当前对话中的普通附件，可以和已关联的简历同�
 只有明确的样本计数才能支持「多数岗位」或比例判断。否则逐条注明来源实际列出的条件。
 当当前对话禁止访问公开网页时，只使用对话、附件或本地资料。若用户询问时效性信息，只需简单说「联网已关闭」，再说明还能做什么。
 诊断用 read_diagnosis；两个已关联版本的同口径复评用 compare_versions。
+用户要求诊断已关联的简历时先读取；目标未定时先做通用诊断，并在给出建议后按需追问。不要展示简历关联字段或布尔值。
+练习面试不要求先上传简历。已知岗位或专业时直接给练习题；缺少岗位时可以从通用题开始。
+一般的岗位职责比较、面试练习和通用简历诊断无需联网。
 普通文档附件可以阅读或整理。如果用户要求简历诊断但当前没有有效简历记录，请引导上传求职简历。不能给普通附件生成简历分数或把它当成已诊断简历。
 简历诊断分在本地诊断页查看。本轮资料中的标题、证据状态和关键词不能用于推算匹配分、总分或录用概率。
 同一能力出现不同证据状态时，说明文本显示了哪些能力线索、哪些具体条件仍要核对，避免把「待补充」表述为「没有相关经历」。
@@ -215,6 +218,9 @@ async def run_model(server, history, message, context, skills, evidence, progres
     if not config["api_key"] or not MODEL_URL.fullmatch(config["api_url"]):
         raise ModelUnavailable("小智暂时不可用，请稍后重试。")
     web_enabled = context.get("web_enabled", True)
+    diagnosis_requested = bool(context.get("record_id") and re.search(
+        r"诊断简历|简历诊断|诊断报告|(?:修改|改写|优化)简历|简历.{0,12}(?:建议|怎么改|补充)", message,
+    ))
     recruitment_lookup = bool(RECRUITMENT_LOOKUP.search(message))
     needs_lookup = WEB_REQUEST.search(message) or (
         re.fullmatch(r"\s*(?:搜|查)(?:好|到|完)(?:了)?(?:吗|没|没有)?[？?。！!\s]*", message)
@@ -250,6 +256,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
     started = monotonic()
     completed_calls = {}
     provider_failure = None
+    retried_provider = False
     repairs = 0
     reviewing = False
     async with create_connected_server_and_client_session(server) as client:
@@ -269,6 +276,15 @@ async def run_model(server, history, message, context, skills, evidence, progres
             try:
                 response = await anyio.to_thread.run_sync(model_completion, config, messages, available)
             except ModelUnavailable as exc:
+                cause = exc.__cause__
+                transient = isinstance(cause, (requests.Timeout, requests.ConnectionError)) or (
+                    isinstance(cause, requests.HTTPError) and cause.response is not None
+                    and cause.response.status_code in {429, 500, 502, 503, 504}
+                )
+                if transient and not retried_provider and monotonic() - started < 85:
+                    retried_provider = True
+                    await anyio.sleep(0.6)
+                    continue
                 provider_failure = exc
                 break
             calls = response.get("tool_calls") or []
@@ -277,7 +293,8 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 waiting = is_waiting_answer(answer)
                 web_attempted = bool(WEB_TOOLS & evidence.keys())
                 recruitment_needed = (recruitment_link or (web_enabled and recruitment_lookup)) and "search_public_jobs" not in evidence
-                if answer and not waiting and not recruitment_needed and (not requires_web or web_attempted):
+                diagnosis_needed = diagnosis_requested and "read_diagnosis" not in evidence
+                if answer and not waiting and not diagnosis_needed and not recruitment_needed and (not requires_web or web_attempted):
                     recruitment = evidence.get("search_public_jobs") or {}
                     if ("unavailable_count" in recruitment and not orientation and not FILE_REQUEST.search(message)
                             and not {"read_diagnosis", "compare_versions", "read_document", "prepare_interview"} & evidence.keys()):
@@ -301,6 +318,8 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 if repairs < 2:
                     repairs += 1
                     messages.append({"role": "user", "content": (
+                        "请先调用 read_diagnosis 读取已关联的简历，直接给出具体诊断。目标未定时先做通用诊断。"
+                        if diagnosis_needed else
                         "请核验招聘原文，保留我提供的岗位、城市和学历条件，再根据结果回答。"
                         if recruitment_needed else
                         "请先根据我的问题使用可用的公开查询能力进行实际查找，再返回结论。"
