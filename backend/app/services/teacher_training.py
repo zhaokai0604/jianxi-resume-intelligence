@@ -84,6 +84,7 @@ def create_class_training_task(
     *,
     issue: str,
     class_name: str = "",
+    organization_id: int = 1,
 ) -> dict[str, Any]:
     issue_text = (issue or "").strip()
     if not issue_text:
@@ -93,7 +94,11 @@ def create_class_training_task(
         db.query(AnalysisRecord, UserProfile)
         .join(User, User.id == AnalysisRecord.user_id)
         .join(UserProfile, UserProfile.user_id == User.id)
-        .filter(AnalysisRecord.status == "success")
+        .filter(
+            AnalysisRecord.status == "success",
+            AnalysisRecord.organization_id == organization_id,
+            User.organization_id == organization_id,
+        )
         .all()
     )
     matched = 0

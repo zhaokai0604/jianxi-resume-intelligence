@@ -31,11 +31,17 @@ class Settings:
     guest_session_cookie_name: str = field(default_factory=lambda: os.getenv("GUEST_SESSION_COOKIE_NAME", "resume_ai_guest_session"))
     guest_session_expire_days: int = field(default_factory=lambda: int(os.getenv("GUEST_SESSION_EXPIRE_DAYS", "30")))
     public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "").strip())
+    trusted_proxy_ips: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            ip.strip() for ip in os.getenv("TRUSTED_PROXY_IPS", "").split(",") if ip.strip()
+        )
+    )
     redis_url: str = field(default_factory=lambda: os.getenv("REDIS_URL", ""))
     use_celery: bool = field(default_factory=lambda: os.getenv("USE_CELERY", "false").lower() == "true")
     allow_register: bool = field(default_factory=lambda: os.getenv("ALLOW_REGISTER", "true").lower() == "true")
     admin_username: str = field(default_factory=lambda: os.getenv("ADMIN_USERNAME", "admin"))
     admin_password: str = field(default_factory=lambda: os.getenv("ADMIN_PASSWORD", ""))
+    allow_weak_admin_password: bool = field(default_factory=lambda: os.getenv("ALLOW_WEAK_ADMIN_PASSWORD", "false").lower() == "true")
     admin_display_name: str = field(default_factory=lambda: os.getenv("ADMIN_DISPLAY_NAME", "系统管理员"))
     deepseek_api_key: str = field(default_factory=lambda: os.getenv("DEEPSEEK_API_KEY", ""))
     deepseek_api_url: str = field(default_factory=lambda: os.getenv("DEEPSEEK_API_URL", "https://api.deepseek.com/chat/completions"))
@@ -84,7 +90,8 @@ def _validate_settings(settings: Settings) -> None:
         warnings.warn(message, stacklevel=2)
         logger.warning(message)
     if is_production_like():
-        if settings.admin_password in _INSECURE_ADMIN_PASSWORDS or len(settings.admin_password) < 12:
+        minimum_length = 8 if settings.allow_weak_admin_password else 12
+        if settings.admin_password in _INSECURE_ADMIN_PASSWORDS or len(settings.admin_password) < minimum_length:
             raise RuntimeError("ADMIN_PASSWORD is still the demo password; set a unique production password.")
         # Public registration is a deployment policy, not an unsafe default.
         # The endpoint still applies rate limiting, password validation, and

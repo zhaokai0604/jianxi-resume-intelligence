@@ -33,6 +33,8 @@ def current_user_from_request(request: Request, db: Session) -> User | None:
     user = db.query(User).filter(User.id == user_id).first()
     if not user or user.username == settings.default_user_name or user.status != "active":
         return None
+    if int(payload.get("ver", 0)) != int(getattr(user, "session_version", 1) or 1):
+        return None
     return user
 
 

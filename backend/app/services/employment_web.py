@@ -13,6 +13,26 @@ from urllib.parse import quote, urlsplit
 from app.services.employment_documents import safe_text
 
 BODY_LIMIT = 640_000
+_DENIED_SSRF_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
+def _is_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if not address.is_global or address.is_multicast:
+        return False
+    if any(address in network for network in _DENIED_SSRF_NETWORKS):
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        for embedded in (address.ipv4_mapped, address.sixtofour):
+            if embedded is not None and not _is_public_ip(embedded):
+                return False
+        if address.teredo is not None:
+            if not _is_public_ip(address.teredo[0]) or not _is_public_ip(address.teredo[1]):
+                return False
+    return True
 
 
 class PageText(HTMLParser):
@@ -89,7 +109,7 @@ def fetch_public_page(url):
             return {"status": "invalid_public_url"}
         answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         addresses = [ipaddress.ip_address(entry[4][0]) for entry in answers]
-        if not addresses or any(not address.is_global or address.is_multicast for address in addresses):
+        if not addresses or any(not _is_public_ip(address) for address in addresses):
             return {"status": "invalid_public_url"}
         address = next((entry[4][0] for entry in answers if entry[0] == socket.AF_INET), answers[0][4][0])
         connection = http.client.HTTPSConnection(host, timeout=5, context=ssl.create_default_context())

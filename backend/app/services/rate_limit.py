@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _buckets: dict[str, list[float]] = defaultdict(list)
+_MAX_MEMORY_BUCKETS = 10_000
 _redis_client = None
 _redis_checked = False
 
@@ -19,9 +20,18 @@ _redis_checked = False
 def _memory_check_rate_limit(key: str, limit: int, window_seconds: int) -> bool:
     now = time.time()
     with _lock:
+        if len(_buckets) >= _MAX_MEMORY_BUCKETS and key not in _buckets:
+            expired = [k for k, stamps in _buckets.items() if not stamps or now - stamps[-1] >= window_seconds]
+            for k in expired:
+                del _buckets[k]
+            while len(_buckets) >= _MAX_MEMORY_BUCKETS:
+                _buckets.pop(next(iter(_buckets)))
         bucket = [stamp for stamp in _buckets[key] if now - stamp < window_seconds]
         if len(bucket) >= limit:
-            _buckets[key] = bucket
+            if bucket:
+                _buckets[key] = bucket
+            else:
+                _buckets.pop(key, None)
             return False
         bucket.append(now)
         _buckets[key] = bucket

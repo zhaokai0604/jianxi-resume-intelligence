@@ -73,13 +73,15 @@ def init_db() -> None:
                     existing_admin.display_name = cfg.admin_display_name
                     changed = True
                 if not verify_password(cfg.admin_password, existing_admin.password_hash):
-                    validate_password_strength(cfg.admin_password)
+                    if not cfg.allow_weak_admin_password:
+                        validate_password_strength(cfg.admin_password)
                     existing_admin.password_hash = hash_password(cfg.admin_password)
                     changed = True
                 if changed:
                     db.commit()
             else:
-                validate_password_strength(cfg.admin_password)
+                if not cfg.allow_weak_admin_password:
+                    validate_password_strength(cfg.admin_password)
                 admin = User(
                     username=admin_username,
                     password_hash=hash_password(cfg.admin_password),
@@ -105,6 +107,8 @@ def _ensure_runtime_schema() -> None:
             statements.append("ALTER TABLE users ADD COLUMN role VARCHAR(20) NOT NULL DEFAULT 'user'")
         if "status" not in user_columns:
             statements.append("ALTER TABLE users ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'active'")
+        if "session_version" not in user_columns:
+            statements.append("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
         if "last_login_at" not in user_columns:
             statements.append("ALTER TABLE users ADD COLUMN last_login_at DATETIME NULL")
         if statements:

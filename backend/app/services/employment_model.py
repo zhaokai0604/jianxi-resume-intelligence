@@ -1,6 +1,7 @@
 """Model-driven MCP orchestration for the employment conversation."""
 
 import json
+import logging
 import os
 import re
 from time import monotonic
@@ -10,10 +11,12 @@ import requests
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from app.core.env import is_production_like
-from app.services.ai_http import get_ai_session
+from app.services.ai_http import get_ai_session, reset_ai_session
 from app.services.employment_documents import conversation_documents, safe_text
 from app.services.employment_office import EXPORT_TOOLS
 from app.services.runtime_config import get_ai_runtime_config
+
+logger = logging.getLogger(__name__)
 
 MODEL_SKILL = {"slug": "employment-agent", "name": "小智", "version": 1}
 WEB_TOOLS = frozenset({"search_public_jobs", "search_public_web", "read_public_page"})
@@ -34,6 +37,7 @@ RECRUITMENT_LOOKUP = re.compile(
 )
 FILE_REQUEST = re.compile(r"下载|导出|生成.{0,12}(?:文件|文档|报告|清单)|做成(?:.{0,10}文件|文档|报告|表格)|Word|Excel|PPT|PowerPoint|幻灯片|\.(?:docx|xlsx|pptx)", re.I)
 WAITING_ANSWER = re.compile(r"(?:^|[。！？\n])\s*[*「“]*(?:我(?:现在|这就|会)?|小智)?(?:正(?:在)?|为你|为您|接下来|马上|请稍等|请稍候|稍等|稍候|等我|待我)(?:为你|为您)?[^。！？\n]{0,28}(?:查(?:询|找|看)|搜(?:索|集)|检索|读取|整理|核实|稍候|稍等)|^\s*(?:请)?稍(?:等|候)")
+NOT_READ_YET = re.compile(r"(?:还没有|尚未|未|需要先|请先)(?:读取|查看|获取).{0,18}(?:简历|诊断|附件)")
 INTERNAL_LINE = re.compile(r"^\s*(?:[-*#•]\s*)*(?:模型配置|系统提示词|调试(?:信息|日志)|测试(?:日志|配置|环境)|(?:MCP|API)\s*(?:密钥|配置|端点|地址)|(?:api_key|tool_calls|reasoning_content|temperature|max_tokens|enable_thinking|base_url))\s*\*{0,2}\s*[:：]", re.I)
 ACTIVITY_LABELS = {
     "understand": ("正在理解你的问题", "已理解问题"),
@@ -81,7 +85,7 @@ documents 列出当前对话中的普通附件，可以和已关联的简历同�
 用户要求诊断已关联的简历时先读取；目标未定时先做通用诊断，并在给出建议后按需追问。不要展示简历关联字段或布尔值。
 练习面试不要求先上传简历。已知岗位或专业时直接给练习题；缺少岗位时可以从通用题开始。
 一般的岗位职责比较、面试练习和通用简历诊断无需联网。
-普通文档附件可以阅读或整理。如果用户要求简历诊断但当前没有有效简历记录，请引导上传求职简历。不能给普通附件生成简历分数或把它当成已诊断简历。
+普通文档附件可以阅读或整理。如果用户把简历作为普通附件（documents）发来并要求查看或给修改建议，而当前没有有效简历记录（has_resume=false），请先调用 read_document 阅读脱敏后的附件正文，结合读到的结构与内容给出具体修改建议，同时说明如需六维打分和诊断报告可点击「上传简历」。不能给普通附件生成简历分数或把它当成已诊断简历。
 简历诊断分在本地诊断页查看。本轮资料中的标题、证据状态和关键词不能用于推算匹配分、总分或录用概率。
 同一能力出现不同证据状态时，说明文本显示了哪些能力线索、哪些具体条件仍要核对，避免把「待补充」表述为「没有相关经历」。
 词条和证据状态只表示文本线索。描述简历时用「有……线索」「简历提到……」，不要说已验证、完全匹配或擅自加引号。
@@ -111,17 +115,68 @@ def model_agent_enabled():
 
 def model_completion(config, messages, tools):
     try:
-        body = {"model": config["model"], "messages": messages, "enable_thinking": False, "max_tokens": 2000}
+        body = {"model": config["model"], "messages": messages, "max_tokens": 2000, "stream": True}
+        if MODEL_URL.fullmatch(config["api_url"]):
+            body["enable_thinking"] = False
         if tools:
             body.update(tools=tools, tool_choice="auto")
-        response = get_ai_session().post(
-            config["api_url"], headers={"Authorization": f"Bearer {config['api_key']}"},
+        started_at = monotonic()
+        with get_ai_session().post(
+            config["api_url"],
+            headers={"Authorization": f"Bearer {config['api_key']}"},
             json=body,
-            timeout=(6, 22),
-        )
-        response.raise_for_status()
-        return response.json()["choices"][0]["message"]
+            timeout=(8, 35),
+            stream=True,
+        ) as response:
+            response.raise_for_status()
+            content_type = (response.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in content_type and "application/json" in content_type:
+                return response.json()["choices"][0]["message"]
+            content_parts = []
+            tool_calls_by_index = {}
+            for raw_line in response.iter_lines(decode_unicode=False):
+                if monotonic() - started_at > 95:
+                    raise requests.ReadTimeout("Model stream exceeded 95s budget")
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                frame = json.loads(data_str)
+                choices = frame.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or choices[0].get("message") or {}
+                piece = delta.get("content")
+                if isinstance(piece, str) and piece:
+                    content_parts.append(piece)
+                for call_delta in delta.get("tool_calls") or []:
+                    idx = int(call_delta.get("index", 0))
+                    entry = tool_calls_by_index.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if call_delta.get("id"):
+                        entry["id"] = str(call_delta["id"])
+                    if call_delta.get("type"):
+                        entry["type"] = str(call_delta["type"])
+                    fn = call_delta.get("function") or {}
+                    if fn.get("name"):
+                        entry["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["function"]["arguments"] += str(fn["arguments"])
+            result = {"content": "".join(content_parts)}
+            if tool_calls_by_index:
+                result["tool_calls"] = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
+            return result
     except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as exc:
+        if isinstance(exc, (requests.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+            reset_ai_session()
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.warning("model_completion failed: exc=%s status=%s", type(exc).__name__, status)
         raise ModelUnavailable("小智暂时没有完成这次回答，请重试。") from exc
 
 
@@ -193,7 +248,12 @@ def web_summary(evidence):
 def tool_for_model(name, payload):
     if name == "read_diagnosis":
         review = payload.get("role_review") or {}
-        result = {key: payload[key] for key in ("status", "external") if key in payload}
+        result = {key: payload[key] for key in ("status", "external", "score") if key in payload}
+        if payload.get("position"):
+            result["position"] = safe_text(payload["position"])
+        for list_key in ("missing_skills", "jd_matched", "jd_missing"):
+            if payload.get(list_key):
+                result[list_key] = [safe_text(item) for item in payload[list_key][:6]]
         result["review"] = [{"requirement": safe_text(row["requirement"]), "level": row["level"],
                              "question": safe_text(row["question"]), "suggestion": safe_text(row["suggestion"])}
                             for row in review.get("rows", [])]
@@ -255,7 +315,13 @@ async def run_model(server, history, message, context, skills, evidence, progres
         raise ModelUnavailable("小智暂时不可用，请稍后重试。")
     web_enabled = context.get("web_enabled", True)
     diagnosis_requested = bool(context.get("record_id") and re.search(
-        r"诊断简历|简历诊断|诊断报告|(?:修改|改写|优化)简历|简历.{0,12}(?:建议|怎么改|补充)", message,
+        r"(?:诊断|评估|评价|分析|看(?:看|一下)?|读(?:读|一下)?|修改|改写|优化|检查|结合|携带|上传|关联).{0,12}简历"
+        r"|简历.{0,12}(?:诊断|评估|建议|怎么改|补充|问题|情况|内容|怎么样|分析)",
+        message,
+    ))
+    document_requested = bool(conversation_documents(context) and re.search(
+        r"简历|附件|文档|文件|材料|内容|读|看|分析|总结|整理",
+        message,
     ))
     recruitment_lookup = bool(RECRUITMENT_LOOKUP.search(message))
     needs_lookup = WEB_REQUEST.search(message) or (
@@ -306,7 +372,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
     started = monotonic()
     completed_calls = {}
     provider_failure = None
-    retried_provider = False
+    transient_retries = 0
     repairs = 0
     reviewing = False
     async with create_connected_server_and_client_session(server) as client:
@@ -332,7 +398,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
                  and (not orientation_only or item.name != "search_public_jobs")]
         used = {}
         for step in range(10):
-            if monotonic() - started > 120:
+            if monotonic() - started > 150:
                 break
             limits = {"read_diagnosis": 2, "search_jobs": 2, "search_public_jobs": 2, "read_public_page": 3,
                       **dict.fromkeys(EXPORT_TOOLS, 2)}
@@ -349,13 +415,13 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 response = await anyio.to_thread.run_sync(model_completion, config, messages, available)
             except ModelUnavailable as exc:
                 cause = exc.__cause__
-                transient = isinstance(cause, (requests.Timeout, requests.ConnectionError)) or (
+                transient = isinstance(cause, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)) or (
                     isinstance(cause, requests.HTTPError) and cause.response is not None
-                    and cause.response.status_code in {429, 500, 502, 503, 504}
+                    and cause.response.status_code in {408, 429, 500, 502, 503, 504}
                 )
-                if transient and not retried_provider and monotonic() - started < 85:
-                    retried_provider = True
-                    await anyio.sleep(0.6)
+                if transient and transient_retries < 2 and monotonic() - started < 120:
+                    transient_retries += 1
+                    await anyio.sleep(0.8 * transient_retries)
                     continue
                 provider_failure = exc
                 break
@@ -366,7 +432,16 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 web_attempted = bool(WEB_TOOLS & evidence.keys())
                 recruitment_needed = (recruitment_link or (web_enabled and recruitment_lookup)) and "search_public_jobs" not in evidence
                 diagnosis_needed = diagnosis_requested and "read_diagnosis" not in evidence
-                if answer and not waiting and not diagnosis_needed and not recruitment_needed and (not requires_web or web_attempted):
+                document_needed = document_requested and "read_document" not in evidence
+                not_read_claim = bool(NOT_READ_YET.search(answer)) and (
+                    (bool(context.get("record_id")) and "read_diagnosis" not in evidence)
+                    or (bool(conversation_documents(context)) and "read_document" not in evidence)
+                )
+                if (
+                    answer and not waiting and not not_read_claim
+                    and not diagnosis_needed and not document_needed and not recruitment_needed
+                    and (not requires_web or web_attempted)
+                ):
                     recruitment = evidence.get("search_public_jobs") or {}
                     if ("unavailable_count" in recruitment and not orientation and not FILE_REQUEST.search(message)
                             and not {"read_diagnosis", "compare_versions", "read_document", "prepare_interview"} & evidence.keys()):
@@ -391,7 +466,9 @@ async def run_model(server, history, message, context, skills, evidence, progres
                     repairs += 1
                     messages.append({"role": "user", "content": (
                         "请先调用 read_diagnosis 读取已关联的简历，直接给出具体诊断。目标未定时先做通用诊断。"
-                        if diagnosis_needed else
+                        if (diagnosis_needed or (context.get("record_id") and "read_diagnosis" not in evidence and not_read_claim)) else
+                        "请先调用 read_document 读取已附文档内容，再根据读到的内容回答。"
+                        if (document_needed or (conversation_documents(context) and "read_document" not in evidence and not_read_claim)) else
                         "请核验招聘原文，保留我提供的岗位、城市和学历条件，再根据结果回答。"
                         if recruitment_needed else
                         "请先根据我的问题使用可用的公开查询能力进行实际查找，再返回结论。"

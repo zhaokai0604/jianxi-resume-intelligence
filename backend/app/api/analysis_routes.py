@@ -35,7 +35,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.env import is_production_like
 from app.models.entities import AnalysisRecord, BatchTask, UploadedFile
-from app.services.storage import resolve_allowed_data_path, safe_download_filename, save_upload_bytes, validate_upload
+from app.services.storage import read_upload_limited, resolve_allowed_data_path, safe_download_filename, save_upload_bytes, validate_upload
 from app.tasks.celery_app import celery_enabled
 from app.utils.json_tools import dumps
 
@@ -117,7 +117,7 @@ async def analyze_single(
     stream: bool = Form(False),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    content = await file.read()
+    content = await read_upload_limited(file, allow_zip=False)
     validate_upload(file.filename or "", len(content), allow_zip=False)
     actor = resolve_actor(request, db)
     enforce_upload_rate_limit(request, actor)
@@ -228,7 +228,7 @@ async def analyze_zip(
     enable_ai: bool = Form(True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    content = await file.read()
+    content = await read_upload_limited(file, allow_zip=True)
     validate_upload(file.filename or "", len(content), allow_zip=True)
     if not (file.filename or "").lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="批量分析只接受 .zip 文件。")

@@ -49,8 +49,23 @@ def save_upload_bytes(content: bytes, filename: str, directory: Path | None = No
     return stored_path
 
 
+async def read_upload_limited(file: UploadFile, *, allow_zip: bool = False) -> bytes:
+    """Stream-read an uploaded file with a hard byte ceiling before full buffering."""
+    max_mb = settings.max_zip_total_size_mb if allow_zip else settings.max_upload_size_mb
+    max_bytes = max_mb * 1024 * 1024
+    chunks = bytearray()
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > max_bytes:
+            raise HTTPException(status_code=400, detail=f"文件大小超过 {max_mb}MB 限制。")
+    return bytes(chunks)
+
+
 async def save_upload(file: UploadFile, directory: Path | None = None) -> Path:
-    content = await file.read()
+    content = await read_upload_limited(file, allow_zip=True)
     return save_upload_bytes(content, file.filename or "", directory)
 
 

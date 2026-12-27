@@ -88,9 +88,13 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
 
 
 @router.post("/auth/logout")
-def logout(response: Response) -> dict[str, bool]:
-    from app.api.platform import clear_session_cookie
+def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, bool]:
+    from app.api.platform import clear_session_cookie, current_user_from_request
 
+    user = current_user_from_request(request, db)
+    if user:
+        user.session_version = int(getattr(user, "session_version", 1) or 1) + 1
+        db.commit()
     clear_session_cookie(response)
     return {"logged_out": True}
 

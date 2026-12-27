@@ -21,7 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.database import SessionLocal
 from app.models.employment_agent import EmploymentConversation, EmploymentSkill, EmploymentTurn
 from app.models.entities import AnalysisRecord, JobProfile, User
-from app.services.ai_http import get_ai_session
+from app.services.ai_http import get_ai_session, reset_ai_session
 from app.services.employment_coaching import coaching_reply, update_coaching_facts
 from app.services.employment_documents import conversation_documents, safe_text
 from app.services.employment_checkpoints import position_key, safe_checkpoint_value, save_checkpoint
@@ -250,10 +250,10 @@ def search_with_qwen(position, region, *, general=False, education="", platform_
     synthesis = ""
     started_at = monotonic()
     try:
-        with get_ai_session().post(url, headers=headers, json=payload, stream=True, timeout=(5, 15)) as response:
+        with get_ai_session().post(url, headers=headers, json=payload, stream=True, timeout=(6, 20)) as response:
             response.raise_for_status()
             for line in response.iter_lines():
-                if monotonic() - started_at > 28:
+                if monotonic() - started_at > 35:
                     break
                 if not line.startswith(b"data:"):
                     continue
@@ -276,7 +276,10 @@ def search_with_qwen(position, region, *, general=False, education="", platform_
                         synthesis = (synthesis + delta)[:1300]
                 if rows and (len(synthesis) >= 1000 or choices and choices[0].get("finish_reason") in {"stop", "length"}):
                     break
-    except (requests.RequestException, ValueError, AttributeError, TypeError):
+    except (requests.RequestException, ValueError, AttributeError, TypeError) as exc:
+        if isinstance(exc, (requests.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+            reset_ai_session()
+        logger.warning("search_with_qwen failed: exc=%s", type(exc).__name__)
         if not rows:
             return {"status": "unavailable", "items": []}
     items = []
@@ -428,7 +431,17 @@ def make_mcp_server(user_id, org_id, context, allowed, *, evidence=None, skills=
         with SessionLocal() as db:
             row = owned_record(db, user_id, org_id, context.get("record_id"))
             sections = loads(row.sections_json, {}) if row and evidence is None else {}
-            match = loads(row.match_result_json, {}) if row and evidence is None else {}
+            raw_match = loads(row.match_result_json, {}) if row else {}
+            if row and evidence is None:
+                match = raw_match
+            elif row and isinstance(raw_match, dict):
+                match = {
+                    "target_position": safe_text(row.target_position or ""),
+                    "matched_keywords": [safe_text(k) for k in (raw_match.get("matched_keywords") or [])[:5]],
+                    "missing_keywords": [safe_text(k) for k in (raw_match.get("missing_keywords") or [])[:5]],
+                }
+            else:
+                match = {}
             diagnosis = loads(row.diagnosis_json, []) if row and evidence is None else []
             result = build_interview_prep(sections, match, diagnosis, public_label(position), enable_ai=False)
             questions = [question for group in result.get("categories", []) for question in group.get("questions", [])]
@@ -865,6 +878,7 @@ async def run_turn(turn_id, attempt):
         except InterruptedError:
             return
         except ModelUnavailable as exc:
+            logger.warning("就业模型调用失败，消息编号 %s，原因=%r", turn_id, exc.__cause__ or exc)
             values = {"answer": str(exc), "status": "failed", "evidence": visible(finished=True)}
         except Exception:
             logger.exception("就业模型工具调用失败，消息编号 %s", turn_id)
@@ -947,5 +961,5 @@ async def run_turn(turn_id, attempt):
         return
     except Exception:
         logger.exception("就业会话工具调用失败，消息编号 %s", turn_id)
-        values = {"status": "failed"}
+        values = {"answer": "这次没有完成，请重试。", "status": "failed"}
     await anyio.to_thread.run_sync(persist_turn, turn_id, attempt, values)

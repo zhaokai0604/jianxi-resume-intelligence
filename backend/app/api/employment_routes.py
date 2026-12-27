@@ -428,7 +428,10 @@ def create_turn(
     prior_position = previous.context.get("position") if previous else ""
     if prior_position and context.get("position") and position_key(prior_position) != position_key(context["position"]):
         context.pop("checkpoint_bound_id", None)
-        if previous.context.get("record_id") == context.get("record_id"):
+        keep_resume = "record_id" in payload.model_fields_set and bool(
+            re.search(r"简历|诊断|评估|复评", payload.text)
+        )
+        if previous.context.get("record_id") == context.get("record_id") and not keep_resume:
             context["record_id"] = None
         context["compare_record_id"] = None
     checkpoint, checkpoint_message = resolve_checkpoint(db, actor.user.id, actor.organization_id,

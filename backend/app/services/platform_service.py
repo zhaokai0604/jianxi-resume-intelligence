@@ -1542,7 +1542,7 @@ def download_rewrite_report_file(record_id: int, request: Request, db: Session) 
 def download_report_file(report_id: int, request: Request, format: str, db: Session) -> FileResponse:
     actor = resolve_actor(request, db)
     report = db.query(Report).filter(Report.id == report_id, Report.format == format).first()
-    if not report or report.user_id != actor.user.id:
+    if not report or report.organization_id != actor.organization_id or report.user_id != actor.user.id:
         raise HTTPException(status_code=404, detail="报告不存在。")
     if actor.is_guest and report.guest_session_id != actor.guest_session_id:
         raise HTTPException(status_code=404, detail="报告不存在。")

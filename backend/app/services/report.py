@@ -3,12 +3,17 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
+from xml.sax.saxutils import escape as _xml_escape
 
 from app.core.config import settings
 from app.services.pipeline_utils import label_for_section
 from app.services.scoring import label_for_score
 
 _COMPARISON_SUFFIX = "_review_v2.docx"
+
+
+def _pdf_escape(value: Any) -> str:
+    return _xml_escape(str(value or ""))
 
 
 def export_stem(filename: str, fallback: str = "简历") -> str:
@@ -304,18 +309,18 @@ def generate_pdf_report(path: Path, filename: str, result: dict[str, Any]) -> No
     doc = SimpleDocTemplate(str(path), pagesize=A4, rightMargin=18 * mm, leftMargin=18 * mm, topMargin=18 * mm, bottomMargin=18 * mm)
     story: list[Any] = []
     story.append(Paragraph("简历评价报告", styles["Title"]))
-    story.append(Paragraph(f"分析记录：#{result.get('record_id', '')} · v{result.get('version_no', 1)}", styles["Normal"]))
-    story.append(Paragraph(f"原始文件：{filename}", styles["Normal"]))
+    story.append(Paragraph(f"分析记录：#{_pdf_escape(result.get('record_id', ''))} · v{_pdf_escape(result.get('version_no', 1))}", styles["Normal"]))
+    story.append(Paragraph(f"原始文件：{_pdf_escape(filename)}", styles["Normal"]))
     story.append(Paragraph(f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", styles["Normal"]))
-    story.append(Paragraph(f"分析模式：{result.get('analysis_mode_label') or _analysis_mode_label(result.get('analysis_mode', 'offline'))}", styles["Normal"]))
+    story.append(Paragraph(f"分析模式：{_pdf_escape(result.get('analysis_mode_label') or _analysis_mode_label(result.get('analysis_mode', 'offline')))}", styles["Normal"]))
     _add_scope_pdf(story, styles, result)
     _add_parse_quality_pdf(story, styles, result)
     story.append(Spacer(1, 8))
     total = result.get("total_score", 0)
-    story.append(Paragraph(f"总评分：{total} / 100（{_score_grade_label(total)}）", styles["Heading2"]))
+    story.append(Paragraph(f"总评分：{_pdf_escape(total)} / 100（{_pdf_escape(_score_grade_label(total))}）", styles["Heading2"]))
     match = result.get("match_result", {})
     if match.get("match_rate") is not None:
-        story.append(Paragraph(f"岗位关键词覆盖率：{match.get('match_rate')}%", styles["Normal"]))
+        story.append(Paragraph(f"岗位关键词覆盖率：{_pdf_escape(match.get('match_rate'))}%", styles["Normal"]))
     rows = [["维度", "分数"]] + [[label_for_score(key), str(score)] for key, score in result.get("scores", {}).items()]
     table = Table(rows, colWidths=[95 * mm, 40 * mm])
     table.setStyle(TableStyle([("FONTNAME", (0, 0), (-1, -1), font_name), ("GRID", (0, 0), (-1, -1), 0.5, "#B8C1CC"), ("BACKGROUND", (0, 0), (-1, 0), "#E8F0F7")]))
@@ -325,11 +330,11 @@ def generate_pdf_report(path: Path, filename: str, result: dict[str, Any]) -> No
     _add_sections_pdf(story, styles, result)
     match = result.get("match_result", {})
     story.append(Paragraph("岗位匹配分析", styles["Heading2"]))
-    story.append(Paragraph(f"采用岗位：{match.get('target_position') or '未识别，使用通用建议'}", styles["Normal"]))
-    story.append(Paragraph(f"岗位来源：{_target_source_label(match.get('target_source', 'generic'))}", styles["Normal"]))
-    story.append(Paragraph(match.get("summary", ""), styles["Normal"]))
+    story.append(Paragraph(f"采用岗位：{_pdf_escape(match.get('target_position') or '未识别，使用通用建议')}", styles["Normal"]))
+    story.append(Paragraph(f"岗位来源：{_pdf_escape(_target_source_label(match.get('target_source', 'generic')))}", styles["Normal"]))
+    story.append(Paragraph(_pdf_escape(match.get("summary", "")), styles["Normal"]))
     if match.get("missing_keywords"):
-        story.append(Paragraph("建议补充关键词：" + "、".join(match["missing_keywords"]), styles["Normal"]))
+        story.append(Paragraph("建议补充关键词：" + "、".join(_pdf_escape(k) for k in match["missing_keywords"]), styles["Normal"]))
     _add_job_market_basis_pdf(story, styles, result.get("job_market_match") or {})
     _add_limits_pdf(story, styles, result)
     doc.build(story)
@@ -340,7 +345,7 @@ def _add_scope_pdf(story: list[Any], styles: Any, result: dict[str, Any]) -> Non
 
     story.append(Paragraph("本次分析范围", styles["Heading2"]))
     target = str(result.get("target_position") or "").strip()
-    text = f"评价对象：面向“{target}”岗位的简历。" if target else "评价对象：未提供目标岗位，以下为通用简历质量分析，不代表任何具体岗位的录用判断。"
+    text = f"评价对象：面向“{_pdf_escape(target)}”岗位的简历。" if target else "评价对象：未提供目标岗位，以下为通用简历质量分析，不代表任何具体岗位的录用判断。"
     story.append(Paragraph(text, styles["Normal"]))
     story.append(Paragraph(f"岗位输入：{'已提供岗位或岗位要求' if result.get('job_description_present') or target else '未提供'}", styles["Normal"]))
     story.append(Paragraph("报告用途：辅助修改和复核，不替代招聘方的人工判断。", styles["Normal"]))
@@ -357,9 +362,9 @@ def _add_sections_pdf(story: list[Any], styles: Any, result: dict[str, Any]) -> 
     for key, lines in sections.items():
         if not isinstance(lines, list) or not lines:
             continue
-        story.append(Paragraph(labels.get(key, key), styles["Heading3"]))
+        story.append(Paragraph(_pdf_escape(labels.get(key, key)), styles["Heading3"]))
         for line in lines[:30]:
-            story.append(Paragraph("- " + str(line), styles["Normal"]))
+            story.append(Paragraph("- " + _pdf_escape(line), styles["Normal"]))
 
 
 def _add_limits_pdf(story: list[Any], styles: Any, result: dict[str, Any]) -> None:
@@ -368,10 +373,10 @@ def _add_limits_pdf(story: list[Any], styles: Any, result: dict[str, Any]) -> No
     story.append(Paragraph("使用边界与复核建议", styles["Heading2"]))
     missing = result.get("missing_sections") or []
     if missing:
-        story.append(Paragraph("可补充的板块：" + "、".join(label_for_section(item) for item in missing), styles["Normal"]))
+        story.append(Paragraph("可补充的板块：" + "、".join(_pdf_escape(label_for_section(item)) for item in missing), styles["Normal"]))
     for item in (result.get("action_roadmap") or [])[:5]:
         text = item.get("title") or item.get("action") if isinstance(item, dict) else item
-        story.append(Paragraph("- " + str(text), styles["Normal"]))
+        story.append(Paragraph("- " + _pdf_escape(text), styles["Normal"]))
     story.append(Paragraph("请优先核验：姓名与联系方式、教育和经历时间、项目数据、岗位要求及系统标出的低置信度内容。", styles["Normal"]))
 
 
@@ -405,7 +410,7 @@ def _add_parse_quality_pdf(story: list[Any], styles: Any, result: dict[str, Any]
         story.append(Paragraph("因正文提取不足，总分已做保守封顶处理——证据不足时不给出虚高结论。", styles["Normal"]))
     warnings = list(dict.fromkeys([*(result.get("parse_warnings") or []), *(result.get("quality_warnings") or [])]))
     for item in warnings:
-        story.append(Paragraph("- " + item, styles["Normal"]))
+        story.append(Paragraph("- " + _pdf_escape(item), styles["Normal"]))
 
 
 def _add_job_market_basis_pdf(story: list[Any], styles: Any, market: dict[str, Any]) -> None:
@@ -419,14 +424,14 @@ def _add_job_market_basis_pdf(story: list[Any], styles: Any, market: dict[str, A
     story.append(Paragraph("岗位适配依据", styles["Heading2"]))
     if isinstance(basis, dict) and (basis.get("must_skills") or basis.get("education")):
         if basis.get("education"):
-            story.append(Paragraph(f"学历要求：{basis.get('education')}", styles["Normal"]))
+            story.append(Paragraph(f"学历要求：{_pdf_escape(basis.get('education'))}", styles["Normal"]))
         if basis.get("must_skills"):
-            story.append(Paragraph("技能要求：" + " / ".join(basis.get("must_skills") or []), styles["Normal"]))
+            story.append(Paragraph("技能要求：" + " / ".join(_pdf_escape(s) for s in (basis.get("must_skills") or [])), styles["Normal"]))
         if basis.get("experience_requirements"):
-            story.append(Paragraph("经历要求：" + "、".join(basis.get("experience_requirements") or []), styles["Normal"]))
+            story.append(Paragraph("经历要求：" + "、".join(_pdf_escape(e) for e in (basis.get("experience_requirements") or [])), styles["Normal"]))
         story.append(
             Paragraph(
-                f"当前简历证据：命中 {basis.get('hit_count', 0)} 项，缺失 {basis.get('miss_count', 0)} 项",
+                f"当前简历证据：命中 {_pdf_escape(basis.get('hit_count', 0))} 项，缺失 {_pdf_escape(basis.get('miss_count', 0))} 项",
                 styles["Normal"],
             )
         )
@@ -437,8 +442,8 @@ def _add_job_market_basis_pdf(story: list[Any], styles: Any, market: dict[str, A
                 continue
             story.append(
                 Paragraph(
-                    f"- {item.get('rank', '-')}. {item.get('target_position', '')} · "
-                    f"{item.get('city', '')} · 匹配分 {item.get('match_percent', 0)}",
+                    f"- {_pdf_escape(item.get('rank', '-'))}. {_pdf_escape(item.get('target_position', ''))} · "
+                    f"{_pdf_escape(item.get('city', ''))} · 匹配分 {_pdf_escape(item.get('match_percent', 0))}",
                     styles["Normal"],
                 )
             )
@@ -448,9 +453,9 @@ def _pdf_section(story: list[Any], styles: Any, title: str, items: list[str]) ->
     from reportlab.platypus import Paragraph, Spacer
 
     story.append(Spacer(1, 8))
-    story.append(Paragraph(title, styles["Heading2"]))
+    story.append(Paragraph(_pdf_escape(title), styles["Heading2"]))
     for item in items:
-        story.append(Paragraph("- " + item, styles["Normal"]))
+        story.append(Paragraph("- " + _pdf_escape(item), styles["Normal"]))
 
 
 _FONT_NAME: str | None = None

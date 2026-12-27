@@ -187,6 +187,7 @@ async function loadThread() {
   const generation = ++requestGeneration
   const id = Number(route.params.conversationId)
   clearTimeout(pollTimer)
+  if (creatingForSend && id) return
   current.value = null
   threadLoadError.value = ''
   restoreSettings(null)
@@ -334,7 +335,12 @@ async function refreshThread(id, generation, initial = false) {
   const previousPosition = current.value?.turns.at(-1)?.context?.position
   const lastTurn = thread.turns.at(-1)
   current.value = thread
-  if (initial) restoreSettings(thread)
+  if (initial) {
+    restoreSettings(thread)
+  } else if (lastTurn?.context && submittedPosition?.id === id) {
+    if (!recordId.value && lastTurn.context.record_id) recordId.value = lastTurn.context.record_id
+    if (!region.value && lastTurn.context.region) region.value = lastTurn.context.region
+  }
   if (lastTurn?.status === 'pending') {
     scheduleThreadRefresh(id, generation)
   } else if (lastTurn?.context?.position) {
@@ -1076,7 +1082,7 @@ onBeforeUnmount(() => {
                   @click="removeDocument(file.name)"><X :size="15" /></button>
               </li>
             </ul>
-            <label><input v-model="documentConfirmed" type="checkbox" :disabled="busy" />确认附件已公开或脱敏，同意将提取文本交给小智处理</label>
+            <label><input v-model="documentConfirmed" type="checkbox" :disabled="busy" />确认附件已公开或脱敏，同意将提取文本交给小智处理{{ !recordId && documentFiles.some((f) => /\.(docx|pdf)$/i.test(f.name)) ? '（如需六维评分与标准简历诊断，也可点击下方「上传简历」）' : '' }}</label>
           </div>
           <div class="compose-actions">
             <div class="compose-controls">

@@ -718,3 +718,89 @@ def test_public_guidance_covers_three_roles_and_keeps_unlisted_roles_open(client
             assert any(entry["requirement"] == "冷链交接" for entry in result["rows"])
     generic = review_resume("新工种", {}, web=[{"title": "新工种", "type": "相关岗位资料"}])
     assert generic["profile"] == "general" and all(row["level"] == "待补充" for row in generic["rows"])
+
+
+def test_model_completion_streams_content_and_tool_calls(monkeypatch):
+    class FakeResponse:
+        headers = {"content-type": "text/event-stream"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_lines(self, decode_unicode=False):
+            frames = [
+                b'data: {"choices":[{"delta":{"content":"\xe4\xbd\xa0\xe5\xa5\xbd"}}]}',
+                b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_diag","arguments":"{\\"pos"}}]}}]}',
+                b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"nosis","arguments":"ition\\":\\"test\\"}"}}]}}]}',
+                b"data: [DONE]",
+            ]
+            for frame in frames:
+                yield frame
+
+    captured = {}
+
+    class FakeSession:
+        def post(self, url, headers=None, json=None, timeout=None, stream=None):
+            captured.update(url=url, json=json, timeout=timeout, stream=stream)
+            return FakeResponse()
+
+    monkeypatch.setattr(employment_model, "get_ai_session", lambda: FakeSession())
+    result = employment_model.model_completion(
+        {"api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", "api_key": "k", "model": "qwen-plus"},
+        [{"role": "user", "content": "hi"}],
+        [{"type": "function", "function": {"name": "read_diagnosis"}}],
+    )
+    assert captured["stream"] is True and captured["json"]["enable_thinking"] is False
+    assert result["content"] == "你好"
+    assert result["tool_calls"][0]["function"]["name"] == "read_diagnosis"
+    assert loads(result["tool_calls"][0]["function"]["arguments"], {}) == {"position": "test"}
+
+
+def test_model_keeps_resume_on_position_switch_when_asking_about_resume(client, monkeypatch):
+    login(client)
+    monkeypatch.setenv("EMPLOYMENT_MODEL_AGENT", "true")
+    monkeypatch.setattr(employment_model, "get_ai_runtime_config", lambda: {
+        "api_key": "test", "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "model": "qwen-plus",
+    })
+    with SessionLocal() as db:
+        user = db.query(User).filter(User.username == "sysadmin").one()
+        resume = AnalysisRecord(
+            user_id=user.id, organization_id=user.organization_id, status="success",
+            original_filename="脱敏简历.docx", target_position="软件测试", total_score=84,
+            sections_json=dumps({"education": ["2023-2026 专科 软件技术"], "skills": ["熟悉 SQL 和 Vue"]}),
+        )
+        db.add(resume)
+        db.commit()
+        record_id = resume.id
+
+    seen_tools = []
+
+    def completion(config, messages, tools):
+        if messages[-1]["role"] == "tool":
+            seen_tools.append(loads(messages[-1]["content"], {}))
+            return {"content": "已结合你的简历给出建议。"}
+        return {"tool_calls": [{"id": "diag", "type": "function", "function": {"name": "read_diagnosis", "arguments": "{}"}}]}
+
+    monkeypatch.setattr(employment_model, "model_completion", completion)
+    path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
+    first = client.post(f"{path}/turns", json={
+        "request_key": str(uuid4()), "text": "帮我看看简历有什么问题", "record_id": record_id, "position": "软件测试",
+    })
+    assert first.status_code == 202
+    assert client.get(path).json()["turns"][-1]["status"] == "complete"
+    assert seen_tools[-1]["score"] == 84 and "Vue" in seen_tools[-1]["external"]["recognized_skill_terms"]
+
+    second = client.post(f"{path}/turns", json={
+        "request_key": str(uuid4()), "text": "我想投前端开发，根据我的简历怎么改？", "record_id": record_id, "position": "软件测试",
+    })
+    assert second.status_code == 202
+    turn = client.get(path).json()["turns"][-1]
+    assert turn["status"] == "complete" and turn["context"]["record_id"] == record_id
+    assert turn["context"]["position"] == "前端开发"

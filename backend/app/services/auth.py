@@ -82,9 +82,10 @@ def verify_password(password: str, password_hash: str) -> bool:
     return hmac.compare_digest(candidate, digest)
 
 
-def create_session_token(user_id: int) -> str:
+def create_session_token(user_id: int, session_version: int = 1) -> str:
     payload = {
         "user_id": user_id,
+        "ver": int(session_version or 1),
         "exp": int(time.time()) + settings.session_expire_hours * 3600,
     }
     data = _b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))

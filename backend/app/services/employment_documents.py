@@ -59,13 +59,49 @@ def read_attachment(filename, encoded):
             doc = Document(buffer)
             paragraphs = [paragraph.text for paragraph in doc.paragraphs]
             paragraphs.extend(" | ".join(cell.text for cell in row.cells) for table in doc.tables for row in table.rows)
-            text = "\n".join(paragraphs)
+            for section in doc.sections:
+                paragraphs.extend(p.text for p in section.header.paragraphs)
+                paragraphs.extend(p.text for p in section.footer.paragraphs)
+                paragraphs.extend(" | ".join(c.text for c in r.cells) for t in section.header.tables for r in t.rows)
+                paragraphs.extend(" | ".join(c.text for c in r.cells) for t in section.footer.tables for r in t.rows)
+            text = "\n".join(line for line in paragraphs if line and line.strip())
+            if len(text.strip()) < 40:
+                xml_lines = [
+                    elem.text.strip()
+                    for elem in doc.part.element.iter()
+                    if elem.tag.endswith("}t") and elem.text and elem.text.strip()
+                ]
+                text = "\n".join(dict.fromkeys(xml_lines))
         elif suffix == ".pdf":
             with pdfplumber.open(buffer) as pdf:
                 page_limit_reached = len(pdf.pages) > 15
                 text = "\n".join(page.extract_text() or "" for page in pdf.pages[:15])
+            if len(text.strip()) < 30:
+                try:
+                    import numpy as np
+                    from app.services.parser import _get_ocr_engine
+                    from paddleocr import PaddleOCR
+
+                    ocr = _get_ocr_engine(PaddleOCR)
+                    if ocr is not None:
+                        buffer.seek(0)
+                        ocr_chunks = []
+                        with pdfplumber.open(buffer) as pdf:
+                            for page in pdf.pages[:10]:
+                                image = page.to_image(resolution=180).original
+                                for page_res in ocr.ocr(np.array(image), cls=True) or []:
+                                    for line in page_res or []:
+                                        if len(line) >= 2 and line[1] and str(line[1][0]).strip():
+                                            ocr_chunks.append(str(line[1][0]).strip())
+                        if ocr_chunks:
+                            text = "\n".join(ocr_chunks)
+                except Exception:
+                    pass
         else:
-            text = data.decode("utf-8-sig")
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = data.decode("gb18030")
     except (BadZipFile, UnicodeError, ValueError, KeyError, OSError) as exc:
         raise ValueError("读取文档失败，请检查文件格式或另存为标准文档。") from exc
     except Exception as exc:

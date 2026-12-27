@@ -26,7 +26,7 @@ def _enhance_production_with_evidence(result: dict[str, Any], config: dict[str, 
             headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
             payload={"model": config["model"], "messages": [{"role": "user", "content": prompt}],
                      "response_format": {"type": "json_object"}, "temperature": 0.3, "max_tokens": 600},
-            timeout=35, attempts=1,
+            timeout=45, attempts=2,
         )
         content = response.json()["choices"][0]["message"]["content"]
         incoming = _parse_deepseek_json(content).get("suggestions")

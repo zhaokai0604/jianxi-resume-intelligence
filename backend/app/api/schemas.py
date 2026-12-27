@@ -7,8 +7,8 @@ class BulkDeleteHistoryRequest(BaseModel):
 
 
 class DirectResumeAnalyzeRequest(BaseModel):
-    filename: str
-    content_base64: str
+    filename: str = Field(..., max_length=255)
+    content_base64: str = Field(..., max_length=28_000_000)
     target_position: str = ""
     job_description: str = ""
     job_profile_id: int = 0

@@ -89,7 +89,7 @@ def build_teacher_stats(user: User, db: Session) -> dict[str, Any]:
 
     daily_rows = (
         db.query(func.date(AnalysisRecord.created_at).label("day"), func.count(AnalysisRecord.id))
-        .filter(AnalysisRecord.created_at >= week_start)
+        .filter(success_filter, AnalysisRecord.created_at >= week_start)
         .group_by(func.date(AnalysisRecord.created_at))
         .order_by(func.date(AnalysisRecord.created_at))
         .all()
@@ -257,6 +257,9 @@ def list_admin_records(db: Session, organization_id: int) -> list[dict[str, Any]
     return [admin_record_payload(record, user) for record, user in rows]
 
 
-def list_admin_audit_logs(db: Session) -> list[dict[str, Any]]:
-    logs = db.query(AuditLog).order_by(AuditLog.created_at.desc()).limit(200).all()
+def list_admin_audit_logs(db: Session, organization_id: int | None = None) -> list[dict[str, Any]]:
+    query = db.query(AuditLog)
+    if organization_id is not None:
+        query = query.join(User, User.id == AuditLog.actor_user_id).filter(User.organization_id == organization_id)
+    logs = query.order_by(AuditLog.created_at.desc()).limit(200).all()
     return [audit_log_payload(log) for log in logs]

@@ -391,7 +391,7 @@ def _enhance_production_interview(
             headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
             payload={"model": config["model"], "messages": [{"role": "user", "content": prompt}],
                      "response_format": {"type": "json_object"}, "temperature": 0.5, "max_tokens": 900},
-            timeout=45, attempts=1,
+            timeout=50, attempts=2,
         )
         content = response.json()["choices"][0]["message"]["content"]
         incoming = json.loads(content).get("categories")
