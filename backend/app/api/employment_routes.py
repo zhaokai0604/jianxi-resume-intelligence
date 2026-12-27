@@ -18,8 +18,8 @@ from app.api.actor import ActorContext, resolve_actor, scope_records
 from app.api.request_limits import enforce_upload_rate_limit
 from app.core.database import get_db
 from app.models.employment_agent import (
-    EmploymentConversation,
     EmploymentCheckpoint,
+    EmploymentConversation,
     EmploymentMemory,
     EmploymentMemorySettings,
     EmploymentSkill,
@@ -28,9 +28,20 @@ from app.models.employment_agent import (
 from app.models.entities import AnalysisRecord
 from app.services.employment_agent import BUILTIN_SKILLS, TOOL_NAMES, run_turn, select_skill
 from app.services.employment_checkpoints import (
-    checkpoint_payload, checkpoint_scope, explicit_position, own_resume, position_key, resolve_checkpoint,
+    checkpoint_payload,
+    checkpoint_scope,
+    explicit_position,
+    own_resume,
+    position_key,
+    resolve_checkpoint,
 )
-from app.services.employment_documents import DOCUMENT_COUNT, DOCUMENT_LIMIT, conversation_documents, read_attachment, render_word
+from app.services.employment_documents import (
+    DOCUMENT_COUNT,
+    DOCUMENT_LIMIT,
+    conversation_documents,
+    read_attachment,
+    render_word,
+)
 from app.services.employment_memory import memory_enabled, memory_payload, memory_scope, validate_memory
 from app.services.employment_model import MODEL_SKILL, is_waiting_answer, model_agent_enabled, user_answer
 from app.services.employment_office import ARTIFACTS, EXPORT_TOOLS, render_pptx, render_xlsx
@@ -642,7 +653,7 @@ def preview_skill(payload: SkillImport, actor: ActorContext = Depends(signed_in)
     try:
         markdown = re.fullmatch(r"\s*---\r?\n(.*?)\r?\n---\r?\n(.*)", payload.definition, re.S)
         header = markdown[1] if markdown else payload.definition
-        if any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken, yaml.TagToken))
+        if any(isinstance(token, yaml.AliasToken | yaml.AnchorToken | yaml.TagToken)
                for token in yaml.scan(header)):
             raise ValueError("请使用普通 YAML 字段")
         definition = yaml.safe_load(header)

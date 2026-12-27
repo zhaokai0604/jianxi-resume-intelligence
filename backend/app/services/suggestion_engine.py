@@ -5,8 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.services.score_engine import SECTION_LABELS, label_for_score
 from app.services.optimized_resume import build_vocational_guidance
+from app.services.score_engine import SECTION_LABELS, label_for_score
 
 
 def build_diagnosis(

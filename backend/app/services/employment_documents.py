@@ -2,9 +2,9 @@
 
 import base64
 import binascii
+import re
 from io import BytesIO
 from pathlib import Path
-import re
 from zipfile import BadZipFile, ZipFile
 
 import pdfplumber
@@ -79,8 +79,9 @@ def read_attachment(filename, encoded):
             if len(text.strip()) < 30:
                 try:
                     import numpy as np
-                    from app.services.parser import _get_ocr_engine
                     from paddleocr import PaddleOCR
+
+                    from app.services.parser import _get_ocr_engine
 
                     ocr = _get_ocr_engine(PaddleOCR)
                     if ocr is not None:

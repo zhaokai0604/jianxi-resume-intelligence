@@ -22,21 +22,43 @@ from app.core.database import SessionLocal
 from app.models.employment_agent import EmploymentConversation, EmploymentSkill, EmploymentTurn
 from app.models.entities import AnalysisRecord, JobProfile, User
 from app.services.ai_http import get_ai_session, reset_ai_session
+from app.services.employment_checkpoints import position_key, safe_checkpoint_value, save_checkpoint
 from app.services.employment_coaching import coaching_reply, update_coaching_facts
 from app.services.employment_documents import conversation_documents, safe_text
-from app.services.employment_checkpoints import position_key, safe_checkpoint_value, save_checkpoint
 from app.services.employment_memory import memory_enabled, memory_proposal, recall_memory
-from app.services.employment_model import ACTIVITY_LABELS, MODEL_SKILL, WEB_TOOLS, ModelUnavailable, is_waiting_answer, run_model, tool_for_display, tool_for_model, user_answer
-from app.services.employment_office import EXPORT_TOOLS, SlideData, WorksheetData, office_text, prepare_sheets, prepare_slides
+from app.services.employment_model import (
+    ACTIVITY_LABELS,
+    MODEL_SKILL,
+    WEB_TOOLS,
+    ModelUnavailable,
+    is_waiting_answer,
+    run_model,
+    tool_for_display,
+    tool_for_model,
+    user_answer,
+)
+from app.services.employment_office import (
+    EXPORT_TOOLS,
+    SlideData,
+    WorksheetData,
+    office_text,
+    prepare_sheets,
+    prepare_slides,
+)
 from app.services.employment_standards import review_resume
 from app.services.employment_web import fetch_public_page
-from app.services.recruitment_evidence import declared_education, education_level, recruitment_window, verify_recruitment
 from app.services.external_evidence import build_external_evidence
 from app.services.interview_engine import build_interview_prep
 from app.services.job_market import list_public_jobs
 from app.services.job_profile_presets import list_job_profile_presets
 from app.services.match_engine import match_job
 from app.services.platform_service import build_version_compare, process_single_analysis
+from app.services.recruitment_evidence import (
+    declared_education,
+    education_level,
+    recruitment_window,
+    verify_recruitment,
+)
 from app.services.runtime_config import get_ai_runtime_config
 from app.utils.json_tools import loads
 from app.utils.time import utc_now
@@ -277,7 +299,7 @@ def search_with_qwen(position, region, *, general=False, education="", platform_
                 if rows and (len(synthesis) >= 1000 or choices and choices[0].get("finish_reason") in {"stop", "length"}):
                     break
     except (requests.RequestException, ValueError, AttributeError, TypeError) as exc:
-        if isinstance(exc, (requests.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+        if isinstance(exc, requests.ConnectionError | requests.exceptions.ChunkedEncodingError):
             reset_ai_session()
         logger.warning("search_with_qwen failed: exc=%s", type(exc).__name__)
         if not rows:

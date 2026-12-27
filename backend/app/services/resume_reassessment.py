@@ -26,7 +26,7 @@ def original_basis(record):
     weights = snapshot.get("weights") or sections.get("_weights_used") or {}
     if (
         not isinstance(weights, dict) or not weights or set(weights) - WEIGHTS.keys()
-        or any(not isinstance(value, (int, float)) or not isfinite(value) or value < 0 for value in weights.values())
+        or any(not isinstance(value, int | float) or not isfinite(value) or value < 0 for value in weights.values())
         or abs(sum(weights.values()) - 1) > 0.001
     ):
         weights = {}
@@ -67,7 +67,7 @@ def _lines(values):
 
 def _count(evidence, key):
     value = evidence.get(key, 0)
-    return len(value) if isinstance(value, (list, dict)) else value
+    return len(value) if isinstance(value, list | dict) else value
 
 
 def compare_results(base_record, revision, original, updated, basis, used_original_weights):

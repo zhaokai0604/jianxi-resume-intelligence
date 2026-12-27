@@ -7,7 +7,6 @@ import threading
 import time
 
 import pytest
-
 from fastapi.testclient import TestClient
 
 
@@ -56,6 +55,7 @@ def test_live_worker_persists_after_stream_disconnect(client: TestClient, monkey
     import io
 
     from docx import Document
+
     from app.core.database import SessionLocal
     from app.models.entities import AnalysisRecord
     from app.services import analysis_stream

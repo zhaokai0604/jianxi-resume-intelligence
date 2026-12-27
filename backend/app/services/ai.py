@@ -2,10 +2,10 @@ import json
 import re
 from typing import Any
 
+from app.core.env import is_production_like
 from app.services.ai_http import post_ai_json
 from app.services.runtime_config import get_ai_runtime_config
 from app.services.suggestion_engine import build_structured_suggestions
-from app.core.env import is_production_like
 
 
 def _enhance_production_with_evidence(result: dict[str, Any], config: dict[str, Any]) -> tuple[dict[str, Any], str]:

@@ -18,7 +18,6 @@ def _pdf_escape(value: Any) -> str:
 
 def export_stem(filename: str, fallback: str = "简历") -> str:
     """生成用于下载文件名的安全短名称，不影响数据库中的原始文件名。"""
-    import re
 
     stem = Path(str(filename or "")).stem.strip()
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem)

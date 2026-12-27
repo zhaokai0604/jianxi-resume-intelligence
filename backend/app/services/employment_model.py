@@ -173,7 +173,7 @@ def model_completion(config, messages, tools):
                 result["tool_calls"] = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
             return result
     except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as exc:
-        if isinstance(exc, (requests.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+        if isinstance(exc, requests.ConnectionError | requests.exceptions.ChunkedEncodingError):
             reset_ai_session()
         status = getattr(getattr(exc, "response", None), "status_code", None)
         logger.warning("model_completion failed: exc=%s status=%s", type(exc).__name__, status)
@@ -415,7 +415,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 response = await anyio.to_thread.run_sync(model_completion, config, messages, available)
             except ModelUnavailable as exc:
                 cause = exc.__cause__
-                transient = isinstance(cause, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)) or (
+                transient = isinstance(cause, requests.Timeout | requests.ConnectionError | requests.exceptions.ChunkedEncodingError) or (
                     isinstance(cause, requests.HTTPError) and cause.response is not None
                     and cause.response.status_code in {408, 429, 500, 502, 503, 504}
                 )

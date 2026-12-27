@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 
-
 _PRACTICE = {"internship", "projects", "campus", "others"}
 _LABEL = re.compile(
     r"^(?:个人简历|基本信息|求职意向|教育(?:背景|经历)|工作经历|实习(?:经历|实践)|项目(?:经历|负责人|成员)|"

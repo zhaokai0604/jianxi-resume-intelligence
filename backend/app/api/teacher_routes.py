@@ -21,7 +21,7 @@ router = APIRouter()
 
 def _csv_safe_cell(value: Any) -> Any:
     """Neutralize leading spreadsheet formula triggers without altering numeric types."""
-    if value is None or isinstance(value, (int, float)):
+    if value is None or isinstance(value, int | float):
         return value
     text = str(value)
     if text.lstrip() and text.lstrip()[0] in {"=", "+", "-", "@", "\t", "\r"}:

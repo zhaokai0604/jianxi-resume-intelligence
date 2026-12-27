@@ -10,8 +10,7 @@ from pptx import Presentation
 from app.core.database import SessionLocal
 from app.models.employment_agent import EmploymentTurn
 from app.models.entities import AnalysisRecord, User
-from app.services import employment_agent
-from app.services import employment_model
+from app.services import employment_agent, employment_model
 from app.services.employment_coaching import update_coaching_facts
 from app.services.employment_memory import memory_proposal
 from app.services.employment_standards import review_resume
@@ -740,8 +739,7 @@ def test_model_completion_streams_content_and_tool_calls(monkeypatch):
                 b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"nosis","arguments":"ition\\":\\"test\\"}"}}]}}]}',
                 b"data: [DONE]",
             ]
-            for frame in frames:
-                yield frame
+            yield from frames
 
     captured = {}
 

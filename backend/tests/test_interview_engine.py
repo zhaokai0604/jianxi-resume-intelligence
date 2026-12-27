@@ -1,9 +1,8 @@
-import random
 import json
+import random
 from types import SimpleNamespace
 
 from app.services import interview_engine
-
 from app.services.interview_engine import (
     build_interview_prep,
     build_mock_interview_session,
