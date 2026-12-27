@@ -367,9 +367,32 @@ def parse_resume(path: Path) -> dict[str, Any]:
     }
 
 
+def _validate_docx_expansion(path: Path, max_bytes: int = 20 * 1024 * 1024, max_entries: int = 500) -> None:
+    """Reject ZIP/DOCX containers whose declared or streamed decompressed size exceeds cap."""
+    import zipfile
+
+    with zipfile.ZipFile(path, "r") as archive:
+        entries = archive.infolist()
+        if len(entries) > max_entries:
+            raise ValueError("DOCX 解压条目过多。")
+        if sum(max(item.file_size, 0) for item in entries) > max_bytes:
+            raise ValueError("DOCX 文件解压后体积过大。")
+        streamed = 0
+        for item in entries:
+            with archive.open(item, "r") as member:
+                while True:
+                    chunk = member.read(65536)
+                    if not chunk:
+                        break
+                    streamed += len(chunk)
+                    if streamed > max_bytes:
+                        raise ValueError("DOCX 文件解压后体积过大。")
+
+
 def _parse_docx(path: Path) -> str:
     from docx import Document
 
+    _validate_docx_expansion(path)
     doc = Document(path)
     chunks: list[str] = []
     seen: set[str] = set()

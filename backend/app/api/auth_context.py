@@ -51,7 +51,7 @@ def require_teacher_or_admin(request: Request, db: Session) -> User:
 def set_session_cookie(response: Response, user: User) -> None:
     response.set_cookie(
         key=settings.session_cookie_name,
-        value=create_session_token(user.id),
+        value=create_session_token(user.id, int(getattr(user, "session_version", 1) or 1)),
         max_age=settings.session_expire_hours * 3600,
         httponly=True,
         samesite="lax",
@@ -116,10 +116,18 @@ def write_audit(
 
 
 def client_ip(request: Request) -> str:
-    forwarded_for = request.headers.get("x-forwarded-for", "")
-    if forwarded_for:
-        return forwarded_for.split(",", 1)[0].strip()[:64]
-    return (request.client.host if request.client else "")[:64]
+    peer_ip = (request.client.host if request.client else "").strip()
+    trusted_proxies = set(settings.trusted_proxy_ips)
+    if peer_ip in trusted_proxies:
+        forwarded_for = request.headers.get("x-forwarded-for", "")
+        if forwarded_for:
+            hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
+            for hop in reversed(hops):
+                if hop not in trusted_proxies:
+                    return hop[:64]
+            if hops:
+                return hops[-1][:64]
+    return peer_ip[:64]
 
 
 def active_admin_count(db: Session) -> int:

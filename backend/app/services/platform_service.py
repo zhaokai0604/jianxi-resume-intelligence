@@ -480,12 +480,14 @@ def create_single_analysis_job(
     *,
     target_match_enabled: bool = False,
     stream: bool = False,
+    fixed_basis: dict[str, Any] | None = None,
+    commit: bool = True,
 ) -> AnalysisRecord:
     # 岗位是否参与分析必须由请求开关决定，不能由残留字符串或模板 ID 反推。
     target_match_enabled = bool(target_match_enabled)
     profile = (
         resolve_job_profile(db, ActorContext(user=user, guest_session_id=guest_session_id), job_profile_id)
-        if target_match_enabled
+        if target_match_enabled and fixed_basis is None
         else None
     )
     if target_match_enabled:
@@ -513,17 +515,15 @@ def create_single_analysis_job(
                     "enable_ai": enable_ai,
                     "stream": bool(stream),
                     "target_match_enabled": target_match_enabled,
+                    **({"reassessment_basis": fixed_basis} if fixed_basis is not None else {}),
                 }
             }
         ),
     )
     db.add(record)
-    db.commit()
-    db.refresh(record)
+    db.flush()
     if not record.root_record_id:
         record.root_record_id = record.id
-        db.commit()
-        db.refresh(record)
     db.add(
         UploadedFile(
             organization_id=organization_id_for_user(user),
@@ -536,8 +536,11 @@ def create_single_analysis_job(
             file_size=path.stat().st_size,
         )
     )
-    db.commit()
-    db.refresh(record)
+    if commit:
+        db.commit()
+        db.refresh(record)
+    else:
+        db.flush()
     return record
 
 
@@ -601,7 +604,19 @@ def process_single_analysis(record_id: int) -> None:
         target_position = record.target_position if target_match_enabled else ""
         job_description = record.job_description if target_match_enabled else ""
         try:
-            pipeline = _run_analysis_pipeline(path, target_position, job_description, enable_ai, profile)
+            basis = job_meta.get("reassessment_basis")
+            if isinstance(basis, dict):
+                from app.services.resume_reassessment import run_reassessment
+
+                parent = db.get(AnalysisRecord, record.parent_record_id) if record.parent_record_id else None
+                if not parent or parent.user_id != record.user_id or parent.organization_id != record.organization_id:
+                    raise ValueError("找不到原版简历记录，无法复评。")
+                original = get_source_resume_file(db, parent.id, parent.user_id)
+                if not original or not Path(original.stored_path).exists():
+                    raise ValueError("找不到原版简历文件，无法按同一口径复评。")
+                pipeline = run_reassessment(parent, record, Path(original.stored_path), path, basis)
+            else:
+                pipeline = _run_analysis_pipeline(path, target_position, job_description, enable_ai, profile)
             apply_pipeline_result_to_record(db, record, pipeline)
         except Exception as exc:
             record.status = "failed"
@@ -884,6 +899,12 @@ def record_to_response(
         "job_market_match": job_market_match if isinstance(job_market_match, dict) else {},
     }
     if include_detail:
+        if isinstance(rewrite_preview, dict) and (rewrite_preview or sections_payload):
+            from app.services.optimized_resume import record_rewrite_preview
+
+            rewrite_preview = record_rewrite_preview(
+                sections_payload, rewrite_preview, record.target_position or "", record.job_description or "",
+            )
         scores = loads(record.scores_json, {})
         match_result = loads(record.match_result_json, {})
         if not isinstance(match_result, dict):
@@ -1284,7 +1305,7 @@ def refresh_rewrite_preview(record: AnalysisRecord, enable_ai: bool, db: Session
         line for values in sections.values() if isinstance(values, list) for line in values if str(line).strip()
     )
     evidence = build_evidence(sections, text)
-    from app.services.optimized_resume import attach_optimized_resume
+    from app.services.optimized_resume import record_rewrite_preview
     from app.services.skill_graph import build_skill_graph_hints
 
     rewrite_preview = build_rewrite_preview(sections, match_result, evidence, record.target_position)
@@ -1308,11 +1329,7 @@ def refresh_rewrite_preview(record: AnalysisRecord, enable_ai: bool, db: Session
         match_result.get("missing_keywords") or [],
         record.target_position or "",
     )
-    rewrite_preview = attach_optimized_resume(
-        rewrite_preview,
-        sections,
-        skill_hints=skill_graph.get("hints") or [],
-    )
+    rewrite_preview = record_rewrite_preview(sections_payload, rewrite_preview, record.target_position or "", record.job_description or "")
     template_recommendations = recommend_resume_templates(
         record.target_position,
         sections_payload.get("_weight_template", "default"),
@@ -1436,6 +1453,8 @@ def apply_recommended_job(
         rewrite_preview,
         sections,
         skill_hints=skill_graph.get("hints") or [],
+        target_position=position,
+        job_description=description,
     )
     template_recommendations = recommend_resume_templates(
         position,
@@ -1452,6 +1471,15 @@ def apply_recommended_job(
         result.get("diagnosis", []),
     )
 
+    sections_payload["_evaluation_basis"] = {
+        "position": position,
+        "description": description,
+        "weights": result.get("weights_used", {}),
+        "template": result.get("weight_template", "default"),
+        "requirement_source": {"title": position, "url": job.get("source_url") or "", "type": "已核验招聘"},
+    }
+    sections_payload["_weights_used"] = result.get("weights_used", {})
+    sections_payload["_weight_template"] = result.get("weight_template", "default")
     sections_payload["_job_market_match"] = market_match
     sections_payload["_rewrite_preview"] = rewrite_preview
     sections_payload["_skill_graph"] = skill_graph
@@ -1502,12 +1530,15 @@ def download_rewrite_report_file(record_id: int, request: Request, db: Session) 
     if not record or not record_owned_by_actor(record, actor):
         raise HTTPException(status_code=404, detail="记录不存在。")
     if record.status != "success":
-        raise HTTPException(status_code=400, detail="分析未完成，暂无法导出优化稿。")
+        raise HTTPException(status_code=400, detail="分析未完成，暂无法导出诊断报告与建议。")
     sections = loads(record.sections_json, {})
     preview = sections.get("_rewrite_preview") if isinstance(sections, dict) else {}
-    has_optimized = isinstance(preview, dict) and isinstance(preview.get("optimized_resume"), dict)
-    if not isinstance(preview, dict) or (not preview.get("items") and not has_optimized):
-        raise HTTPException(status_code=400, detail="当前记录没有可用的优化稿。")
+    if not isinstance(sections, dict) or not sections:
+        raise HTTPException(status_code=400, detail="当前记录没有可用的诊断建议。")
+    from app.services.optimized_resume import record_rewrite_preview
+
+    preview = record_rewrite_preview(sections, preview if isinstance(preview, dict) else {},
+                                     record.target_position or "", record.job_description or "")
     path = generate_rewrite_report(record.id, record.original_filename, preview)
     safe_path = resolve_allowed_data_path(path)
     return FileResponse(
@@ -1520,17 +1551,18 @@ def download_rewrite_report_file(record_id: int, request: Request, db: Session) 
 def download_report_file(report_id: int, request: Request, format: str, db: Session) -> FileResponse:
     actor = resolve_actor(request, db)
     report = db.query(Report).filter(Report.id == report_id, Report.format == format).first()
-    if not report or report.user_id != actor.user.id:
+    if not report or report.organization_id != actor.organization_id or report.user_id != actor.user.id:
         raise HTTPException(status_code=404, detail="报告不存在。")
     if actor.is_guest and report.guest_session_id != actor.guest_session_id:
         raise HTTPException(status_code=404, detail="报告不存在。")
     record = db.query(AnalysisRecord).filter(AnalysisRecord.id == report.analysis_record_id).first()
-    if not Path(report.stored_path).exists():
+    if not Path(report.stored_path).exists() or format == "docx" and record:
         if not record:
             raise HTTPException(status_code=404, detail="报告文件不存在。")
         generated = ensure_report_file(record, format)
-        report.stored_path = str(generated)
-        db.commit()
+        if report.stored_path != str(generated):
+            report.stored_path = str(generated)
+            db.commit()
     path = resolve_allowed_data_path(report.stored_path)
     media_type = "application/pdf" if format == "pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     return FileResponse(

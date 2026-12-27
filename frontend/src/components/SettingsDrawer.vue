@@ -62,6 +62,7 @@ const redisHealthLabel = computed(() => {
           <input v-model="platform.enableAi" type="checkbox" />
           <span>启用增强分析</span>
         </label>
+        <p class="panel-subtitle">生产环境仅向外部模型发送固定技能词和栏目统计，不发送简历原文。</p>
         <dl class="kv-list">
           <div><dt>当前模式</dt><dd>{{ platform.modeLabel }}</dd></div>
           <div><dt>后台优化</dt><dd>先生成可用结果，增强分析完成后自动补齐</dd></div>

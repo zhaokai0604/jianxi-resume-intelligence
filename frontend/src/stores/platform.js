@@ -216,6 +216,7 @@ function createPlatformStore(router, route) {
   const parentRecordLabel = ref('')
 
   const tabRouteMap = {
+    employment: { name: 'employment' },
     dashboard: { name: 'dashboard' },
     single: { name: 'workspace-analyze' },
     batch: { name: 'workspace-batch' },
@@ -271,7 +272,7 @@ function createPlatformStore(router, route) {
       'teacher-classes': '班级分析面板',
       'teacher-records': '学生分析概览',
     }
-    return titles[activeTab.value] || '简析智评——大学生简历诊断与求职成长平台'
+    return titles[activeTab.value] || '职途智诊——面向职业院校技能型岗位求职的AI简历诊断与精准就业指导平台'
   })
 
   const pageSubtitle = computed(() => {
@@ -295,7 +296,8 @@ function createPlatformStore(router, route) {
     return subtitles[activeTab.value] || ''
   })
 
-  const modeLabel = computed(() => (enableAi.value ? '增强分析' : '规则分析'))
+  const enhancedAnalysisEnabled = computed(() => enableAi.value && Boolean(healthStatus.value?.external_ai_available))
+  const modeLabel = computed(() => (enhancedAnalysisEnabled.value ? '增强分析' : '规则分析'))
   const historyCount = computed(() => history.value.length)
   const taskCount = computed(() => tasks.value.length)
   const reportCount = computed(() => reports.value.length)
@@ -395,6 +397,7 @@ function createPlatformStore(router, route) {
   const isTeacherTab = (tab) => ['teacher-dashboard', 'teacher-classes', 'teacher-records'].includes(tab)
 
   function routeToTab(currentRoute) {
+    if (currentRoute.name === 'employment') return 'employment'
     if (currentRoute.name === 'workspace-analyze') return 'single'
     if (currentRoute.name === 'workspace-batch') return 'batch'
     if (currentRoute.name === 'workspace-interview') return 'interview'
@@ -1422,7 +1425,7 @@ function createPlatformStore(router, route) {
         jobDescription: useTarget ? String(jobDescription.value || '').trim() : '',
         jobProfileId: useTarget ? selectedJobProfileId.value : 0,
         targetMatchEnabled: useTarget,
-        enableAi: enableAi.value,
+        enableAi: enhancedAnalysisEnabled.value,
         parentRecordId: parentRecordId.value > 0 ? parentRecordId.value : undefined,
         stream: true,
       })
@@ -1578,7 +1581,7 @@ function createPlatformStore(router, route) {
         jobDescription: useTarget ? String(jobDescription.value || '').trim() : '',
         jobProfileId: useTarget ? selectedJobProfileId.value : 0,
         targetMatchEnabled: useTarget,
-        enableAi: enableAi.value,
+        enableAi: enhancedAnalysisEnabled.value,
       })
       if (batchResult.value.reused) {
         error.value = '已有批量任务正在处理，已恢复显示当前任务进度。'
@@ -1938,6 +1941,7 @@ function createPlatformStore(router, route) {
     setTargetMatchEnabled,
     enableTargetMatch,
     enableAi,
+    enhancedAnalysisEnabled,
     loading,
     detailLoading,
     analysisPhase,

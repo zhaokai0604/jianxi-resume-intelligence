@@ -2,7 +2,6 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
-  ArrowRight,
   BarChart3,
   Briefcase,
   Copy,
@@ -68,29 +67,8 @@ const analysisTrustLabel = computed(() => {
   if (q === 'high') return '可信度较高'
   return '按证据采信'
 })
-const rewriteItems = computed(() => platform.result?.rewrite_preview?.items || [])
 const optimizedResume = computed(() => platform.result?.rewrite_preview?.optimized_resume || null)
-const optimizedDiffs = computed(() => optimizedResume.value?.diffs || [])
-const optimizedSections = computed(() => optimizedResume.value?.sections || {})
-const hasOptimizedDraft = computed(
-  () => Boolean(optimizedResume.value?.document_text || optimizedDiffs.value.length || rewriteItems.value.length),
-)
-const draftCompareItems = computed(() => (optimizedDiffs.value.length ? optimizedDiffs.value : rewriteItems.value))
-
-function changeTypeLabel(value) {
-  const key = String(value || '').trim().toLowerCase()
-  const map = {
-    rewrite: '改写',
-    polish: '润色',
-    expand: '补充',
-    compress: '精简',
-    insert: '新增',
-    delete: '删减',
-    metric: '量化',
-    star: 'STAR 化',
-  }
-  return map[key] || value || ''
-}
+const draftCompareItems = computed(() => optimizedResume.value?.diffs || [])
 
 function escapeHtml(value) {
   return String(value || '')
@@ -213,12 +191,12 @@ const tabs = computed(() => {
     { id: 'overview', label: '概览', icon: BarChart3 },
     {
       id: 'diagnosis',
-      label: '诊断与优化稿',
+      label: '诊断与建议',
       icon: Stethoscope,
       count:
         (r.structured_suggestions?.length || 0) +
         (r.diagnosis?.length || 0) +
-        (optimizedDiffs.value.length || rewriteItems.value.length),
+        draftCompareItems.value.length,
     },
     {
       id: 'match',
@@ -373,13 +351,13 @@ onBeforeUnmount(() => {
           <Download :size="16" />PDF
         </a>
         <a
-          v-if="hasOptimizedDraft"
+          v-if="optimizedResume"
           class="primary-action"
           :href="rewriteReportUrl(platform.result.record_id)"
           target="_blank"
           rel="noopener noreferrer"
         >
-          <Download :size="16" />下载优化稿
+          <Download :size="16" />下载诊断报告与建议
         </a>
       </div>
     </section>
@@ -570,17 +548,6 @@ onBeforeUnmount(() => {
     </section>
 
     <section :ref="(el) => setSectionRef('diagnosis', el)" class="detail-tab-panel detail-section diagnosis-workspace">
-      <section class="panel diagnosis-intro-panel">
-        <div class="diagnosis-flow">
-          <span>1. 看问题</span>
-          <ArrowRight :size="14" />
-          <span>2. 对照初稿 / 优化稿</span>
-          <ArrowRight :size="14" />
-          <span>3. 复制或下载成稿</span>
-        </div>
-        <p class="diagnosis-intro">先读诊断与证据，再在下方逐条对照改写；不确定的量化处保留【待补充】，勿编造经历。</p>
-      </section>
-
       <section v-if="platform.result.structured_suggestions?.length" class="panel evidence-suggestion-panel">
         <div class="panel-heading">
           <h3>依据材料补强建议</h3>
@@ -609,46 +576,41 @@ onBeforeUnmount(() => {
         </article>
       </section>
 
-      <section v-else class="layout-two diagnosis-fallback-grid">
-        <div class="panel">
+      <section v-else-if="platform.result.diagnosis?.length || platform.result.suggestions?.length" class="layout-two diagnosis-fallback-grid">
+        <div v-if="platform.result.diagnosis?.length" class="panel">
           <div class="panel-heading">
             <h3>问题诊断</h3>
             <span class="panel-subtitle">{{ platform.result.diagnosis?.length || 0 }} 条</span>
           </div>
-          <ol v-if="platform.result.diagnosis?.length" class="numbered-list">
+          <ol class="numbered-list">
             <li v-for="item in platform.result.diagnosis" :key="item">{{ item }}</li>
           </ol>
-          <p v-else class="table-empty">暂无明显诊断项。</p>
         </div>
-        <div class="panel">
+        <div v-if="platform.result.suggestions?.length" class="panel">
           <div class="panel-heading">
             <h3>修改建议</h3>
             <span class="panel-subtitle">{{ platform.result.suggestions?.length || 0 }} 条</span>
           </div>
-          <ol v-if="platform.result.suggestions?.length" class="numbered-list">
+          <ol class="numbered-list">
             <li v-for="item in platform.result.suggestions" :key="item">{{ item }}</li>
           </ol>
-          <p v-else class="table-empty">暂无建议。</p>
         </div>
       </section>
 
       <ResumeTemplatePanel :recommendations="platform.result.template_recommendations" />
 
-      <section v-if="hasOptimizedDraft" class="panel rewrite-panel optimized-draft-panel">
+      <section v-if="optimizedResume" class="panel rewrite-panel optimized-draft-panel">
         <div class="panel-heading rewrite-panel-heading">
           <div>
-            <h3><Wand2 :size="18" /> 初稿 → 优化稿</h3>
+            <h3><Wand2 :size="18" /> 诊断报告与建议</h3>
             <span class="panel-subtitle">
-              {{ optimizedResume?.summary || platform.result.rewrite_preview?.summary }}
+              {{ optimizedResume.target_position ? `目标岗位：${optimizedResume.target_position}` : '当前按简历原文给出通用建议。' }}
             </span>
             <div class="rewrite-meta-pills">
-              <span v-if="platform.result.rewrite_preview?.mode" class="subtle-pill">
-                {{ platform.rewriteModeLabel(platform.result.rewrite_preview.mode) }}
-              </span>
               <span v-if="optimizedResume?.change_count" class="subtle-pill">
                 {{ optimizedResume.change_count }} 处改动
               </span>
-              <span class="subtle-pill">{{ draftCompareItems.length }} 条对照</span>
+              <span v-if="optimizedResume.question_count" class="subtle-pill">{{ optimizedResume.question_count }} 处待确认</span>
             </div>
           </div>
           <div class="panel-actions">
@@ -658,10 +620,10 @@ onBeforeUnmount(() => {
               target="_blank"
               rel="noopener noreferrer"
             >
-              <Download :size="16" />下载完整优化稿
+              <Download :size="16" />下载诊断报告与建议
             </a>
             <button
-              v-if="platform.enableAi || platform.result.rewrite_preview?.mode === 'deepseek'"
+              v-if="platform.enhancedAnalysisEnabled && !['production', 'prod'].includes(platform.healthStatus?.environment)"
               class="secondary-action"
               :disabled="platform.rewritePreviewLoading"
               @click="platform.refreshRewritePreviewForRecord(true)"
@@ -671,68 +633,34 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="rewrite-legend" aria-hidden="true">
-          <span>初稿</span>
-          <ArrowRight :size="14" />
-          <span>优化稿（可复制）</span>
+        <div v-if="draftCompareItems.length" class="table-scroll">
+          <h4>修改建议对照</h4>
+          <table class="rewrite-comparison-table" role="table">
+            <thead><tr><th>修改前的语句</th><th>修改后的建议</th></tr></thead>
+            <tbody>
+              <tr v-for="(item, index) in draftCompareItems" :key="index">
+                <td><span class="comparison-cell-label">修改前的语句</span>{{ item.original }}</td>
+                <td><span class="comparison-cell-label">修改后的建议</span>
+                  <template v-if="item.change_type === 'question'"><strong>待确认：</strong>{{ item.question }}</template>
+                  <template v-else>{{ item.optimized }}</template>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-
-        <div class="rewrite-list">
-          <article
-            v-for="(item, index) in draftCompareItems"
-            :key="`diff-${index}`"
-            class="rewrite-item"
-          >
-            <header class="rewrite-item-head">
-              <div class="rewrite-item-tags">
-                <i class="rewrite-index">{{ index + 1 }}</i>
-                <span class="subtle-pill">{{ item.section || item.section_key || '改动' }}</span>
-                <span v-if="item.focus" class="subtle-pill soft">{{ item.focus }}</span>
-                <span v-if="item.change_type" class="subtle-pill soft">{{ changeTypeLabel(item.change_type) }}</span>
-              </div>
-              <button
-                type="button"
-                class="text-link copy-btn"
-                @click="handleCopy(item.optimized || item.suggested)"
-              >
-                <Copy :size="14" />复制优化稿
-              </button>
-            </header>
-            <div class="rewrite-compare">
-              <div class="rewrite-col original">
-                <p>{{ item.original || '（新增内容）' }}</p>
-              </div>
-              <div class="rewrite-arrow" aria-hidden="true">
-                <ArrowRight :size="16" />
-              </div>
-              <div class="rewrite-col suggested">
-                <p>{{ item.optimized || item.suggested }}</p>
-              </div>
-            </div>
-          </article>
-        </div>
-
-        <details v-if="Object.keys(optimizedSections).length" class="optimized-full-doc">
-          <summary>预览完整优化稿正文</summary>
-          <div class="optimized-full-body">
-            <div v-for="(lines, key) in optimizedSections" :key="key" class="optimized-section-block">
-              <h4>{{ platform.sectionLabel(key) || key }}</h4>
-              <p v-for="(line, lineIndex) in lines" :key="`${key}-${lineIndex}`">{{ line }}</p>
-            </div>
-          </div>
-        </details>
+        <p v-else class="table-empty">当前没有需要列出的逐句修改或核实项。</p>
       </section>
       <section v-else class="panel rewrite-empty-panel">
         <div class="panel-heading">
-          <h3><Wand2 :size="18" /> 初稿 → 优化稿</h3>
+          <h3><Wand2 :size="18" /> 诊断报告与建议</h3>
         </div>
-        <p class="table-empty">当前记录还没有优化稿，可生成增强改写版。</p>
+        <p class="table-empty">当前记录还没有诊断建议，可以根据原文生成建议。</p>
         <button
           class="secondary-action"
           :disabled="platform.rewritePreviewLoading"
-          @click="platform.refreshRewritePreviewForRecord(true)"
+          @click="platform.refreshRewritePreviewForRecord(platform.enhancedAnalysisEnabled)"
         >
-          <Sparkles :size="16" />{{ platform.rewritePreviewLoading ? '生成中…' : '生成优化稿' }}
+          <Sparkles :size="16" />{{ platform.rewritePreviewLoading ? '生成中…' : '生成诊断建议' }}
         </button>
       </section>
     </section>
@@ -753,11 +681,8 @@ onBeforeUnmount(() => {
             <p v-if="platform.result.match_confidence"><strong>匹配置信度：</strong>{{ Math.round((platform.result.match_confidence || 0) * 100) }}%</p>
             <p v-if="platform.result.rule_score != null || platform.result.match_result?.rule_score != null">
               <strong>规则分：</strong>{{ platform.result.rule_score ?? platform.result.match_result?.rule_score }}
-              <template v-if="(platform.result.semantic_score ?? platform.result.match_result?.semantic_score) != null">
+              <template v-if="platform.result.match_result?.score_policy === 'semantic_primary_rule_evidence'">
                 · <strong>语义分：</strong>{{ platform.result.semantic_score ?? platform.result.match_result?.semantic_score }}
-              </template>
-              <template v-if="platform.result.match_backend || platform.result.match_result?.match_backend">
-                · <strong>融合：</strong>{{ platform.result.match_backend || platform.result.match_result?.match_backend }}
               </template>
             </p>
             <p class="match-summary-text">{{ platform.result.match_result?.summary }}</p>
@@ -943,7 +868,7 @@ onBeforeUnmount(() => {
       <section class="panel">
         <div class="panel-heading">
           <h3>报告与原文件</h3>
-          <span class="panel-subtitle">原简历保留原始内容；评价报告记录本次分析；优化稿仅供修改参考</span>
+          <span class="panel-subtitle">原简历保留原始内容；评价报告记录本次分析；诊断建议供修改参考</span>
         </div>
         <div class="download-actions">
           <a v-if="platform.resolvedSourceResumeUrl(platform.result)" :href="platform.resolvedSourceResumeUrl(platform.result)" target="_blank" rel="noopener noreferrer">
@@ -955,8 +880,8 @@ onBeforeUnmount(() => {
           <a v-if="pdfReportUrl" :href="pdfReportUrl" target="_blank">
             <Download :size="16" />下载 PDF 报告
           </a>
-          <a v-if="hasOptimizedDraft" :href="rewriteReportUrl(platform.result.record_id)" target="_blank" rel="noopener noreferrer">
-            <Download :size="16" />下载优化稿
+          <a v-if="optimizedResume" :href="rewriteReportUrl(platform.result.record_id)" target="_blank" rel="noopener noreferrer">
+            <Download :size="16" />下载诊断报告与建议
           </a>
         </div>
       </section>

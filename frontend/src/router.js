@@ -13,7 +13,7 @@ const NotFoundView = {
 }
 
 const workspaceChildren = [
-  { path: '', redirect: '/dashboard' },
+  { path: '', redirect: '/employment' },
   { path: 'dashboard', name: 'dashboard', component: () => import('./views/DashboardView.vue') },
   { path: 'workspace/analyze', name: 'workspace-analyze', component: () => import('./views/AnalyzeView.vue') },
   { path: 'workspace/batch', name: 'workspace-batch', component: () => import('./views/BatchView.vue') },
@@ -51,6 +51,7 @@ const workspaceChildren = [
 ]
 
 const routes = [
+  { path: '/employment/:conversationId?', name: 'employment', component: () => import('./views/EmploymentView.vue') },
   {
     path: '/',
     component: WorkspaceLayout,

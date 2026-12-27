@@ -60,7 +60,7 @@ function onLiveError() {
         <input type="file" accept=".docx,.pdf" @change="platform.onSingleFile" />
         <UploadCloud :size="30" />
         <strong>{{ platform.singleFile?.name || (platform.parentRecordId ? '上传修改后的简历文件' : '点击或拖拽上传简历') }}</strong>
-        <span>支持 Word / PDF 格式，文件安全存储于本地</span>
+        <span>支持 DOCX / PDF，先核验简历内容，再开始评分</span>
       </label>
 
       <label class="switch-row target-match-switch">
@@ -93,7 +93,7 @@ function onLiveError() {
           <UploadCloud :size="18" />
           {{ platform.loading ? '分析中…' : platform.parentRecordId ? '分析新版本' : '开始分析' }}
         </button>
-        <span>{{ platform.enableAi ? '实时推送分析事件并落库，增强分析后台补齐' : '当前使用规则引擎实时分析并落库' }}</span>
+        <span>{{ platform.enhancedAnalysisEnabled ? '实时诊断，随后补充增强建议' : '使用本地证据诊断与岗位匹配' }}</span>
       </div>
 
       <AnalysisLiveStream
@@ -115,8 +115,9 @@ function onLiveError() {
           <li>未填目标岗：通用分析 + 相似岗位推荐（点击后再出该岗评价）</li>
           <li>已填目标岗：按意向岗位做匹配度与缺失项分析</li>
           <li>上传后实时推送阅读/匹配事件，完成后直接落库</li>
-          <li>在初稿上打磨出可下载优化稿</li>
-          <li>开启增强分析时，诊断与优化稿会在后台自动加深</li>
+          <li>下载诊断报告与逐句修改建议</li>
+          <li>开启增强分析时，诊断与修改建议会在后台进一步生成</li>
+          <li>增强分析仅发送固定技能词和栏目统计，简历原文保留在本地</li>
           <li>Word / PDF 评价报告一键导出</li>
         </ul>
       </section>

@@ -43,8 +43,16 @@ router = APIRouter()
 
 @router.get("/admin/jobs")
 def admin_job_profiles(request: Request, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    require_admin(request, db)
-    rows = db.query(JobProfile, User).join(User, JobProfile.user_id == User.id).order_by(JobProfile.updated_at.desc()).limit(200).all()
+    admin = require_admin(request, db)
+    org_id = organization_id_for_user(admin)
+    rows = (
+        db.query(JobProfile, User)
+        .join(User, JobProfile.user_id == User.id)
+        .filter(JobProfile.organization_id == org_id, User.organization_id == org_id)
+        .order_by(JobProfile.updated_at.desc())
+        .limit(200)
+        .all()
+    )
     return [
         {
             "id": profile.id,
@@ -100,7 +108,11 @@ def admin_update_user_status(user_id: int, payload: UserStatusRequest, request: 
     admin = require_admin(request, db)
     if payload.status not in {"active", "disabled"}:
         raise HTTPException(status_code=400, detail="账号状态只能是 active 或 disabled")
-    user = db.query(User).filter(User.id == user_id).first()
+    user = (
+        db.query(User)
+        .filter(User.id == user_id, User.organization_id == organization_id_for_user(admin))
+        .first()
+    )
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     if user.username == settings.default_user_name:
@@ -110,6 +122,8 @@ def admin_update_user_status(user_id: int, payload: UserStatusRequest, request: 
     if user.role == "admin" and payload.status == "disabled" and active_admin_count(db) <= 1:
         raise HTTPException(status_code=400, detail="不能禁用最后一个管理员")
     user.status = payload.status
+    if payload.status == "disabled":
+        user.session_version = int(getattr(user, "session_version", 1) or 1) + 1
     write_audit(db, admin, request, "admin.user.status", "user", user.id, {"status": payload.status})
     db.commit()
     db.refresh(user)
@@ -122,7 +136,11 @@ def admin_update_user_role(user_id: int, payload: UserRoleRequest, request: Requ
     role = payload.role.strip().lower()
     if role not in {"user", "teacher", "admin"}:
         raise HTTPException(status_code=400, detail="角色只能是 user、teacher 或 admin")
-    user = db.query(User).filter(User.id == user_id).first()
+    user = (
+        db.query(User)
+        .filter(User.id == user_id, User.organization_id == organization_id_for_user(admin))
+        .first()
+    )
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     if user.username == settings.default_user_name:
@@ -135,6 +153,7 @@ def admin_update_user_role(user_id: int, payload: UserRoleRequest, request: Requ
         return {"updated": True, "user": user_payload(user)}
     previous_role = user.role
     user.role = role
+    user.session_version = int(getattr(user, "session_version", 1) or 1) + 1
     write_audit(db, admin, request, "admin.user.role", "user", user.id, {"from": previous_role, "to": role})
     db.commit()
     db.refresh(user)
@@ -144,7 +163,11 @@ def admin_update_user_role(user_id: int, payload: UserRoleRequest, request: Requ
 @router.post("/admin/users/{user_id}/reset-password")
 def admin_reset_user_password(user_id: int, payload: ResetPasswordRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     admin = require_admin(request, db)
-    user = db.query(User).filter(User.id == user_id).first()
+    user = (
+        db.query(User)
+        .filter(User.id == user_id, User.organization_id == organization_id_for_user(admin))
+        .first()
+    )
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     if user.username == settings.default_user_name:
@@ -152,6 +175,7 @@ def admin_reset_user_password(user_id: int, payload: ResetPasswordRequest, reque
     next_password = payload.password or generate_temp_password()
     validate_password_strength(next_password, payload.confirm_password or next_password)
     user.password_hash = hash_password(next_password)
+    user.session_version = int(getattr(user, "session_version", 1) or 1) + 1
     write_audit(db, admin, request, "admin.user.reset_password", "user", user.id, {"generated": not bool(payload.password)})
     db.commit()
     return {"updated": True, "user_id": user.id, "temporary_password": next_password if not payload.password else ""}
@@ -166,7 +190,11 @@ def admin_records(request: Request, db: Session = Depends(get_db)) -> list[dict[
 @router.delete("/admin/records/{record_id}")
 def admin_delete_record(record_id: int, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     admin = require_admin(request, db)
-    record = db.query(AnalysisRecord).filter(AnalysisRecord.id == record_id).first()
+    record = (
+        db.query(AnalysisRecord)
+        .filter(AnalysisRecord.id == record_id, AnalysisRecord.organization_id == organization_id_for_user(admin))
+        .first()
+    )
     if not record:
         raise HTTPException(status_code=404, detail="记录不存在")
     try:
@@ -181,8 +209,8 @@ def admin_delete_record(record_id: int, request: Request, db: Session = Depends(
 
 @router.get("/admin/audit-logs")
 def admin_audit_logs(request: Request, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    require_admin(request, db)
-    return list_admin_audit_logs(db)
+    admin = require_admin(request, db)
+    return list_admin_audit_logs(db, organization_id_for_user(admin))
 
 
 @router.get("/admin/ai-config")

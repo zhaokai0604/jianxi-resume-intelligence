@@ -3,8 +3,110 @@
 from __future__ import annotations
 
 import base64
+import threading
+import time
 
+import pytest
 from fastapi.testclient import TestClient
+
+
+def test_non_resume_verification_report_is_rejected_at_upload(client: TestClient):
+    response = client.post(
+        "/api/resumes/analyze-direct",
+        json={"filename": "教育部学籍在线验证报告_学生.pdf", "content_base64": base64.b64encode(b"test").decode()},
+    )
+    assert response.status_code == 400
+    assert "学籍或学历验证材料" in response.json()["detail"]
+
+
+def test_recover_abandoned_live_claim(client: TestClient, monkeypatch):
+    from datetime import timedelta
+
+    from app.core.database import SessionLocal
+    from app.models.entities import AnalysisRecord
+    from app.services.analysis_stream import recover_interrupted_live_analyses
+    from app.utils.json_tools import dumps, loads
+    from app.utils.time import utc_now
+
+    _register(client)
+    monkeypatch.setattr("app.api.analysis_routes.dispatch_single_analysis", lambda *args: None)
+    response = client.post("/api/resumes/analyze-direct", json={
+        "filename": "resume.docx", "content_base64": base64.b64encode(b"test").decode(), "stream": True,
+    })
+    record_id = response.json()["record_id"]
+    with SessionLocal() as db:
+        record = db.get(AnalysisRecord, record_id)
+        record.created_at = utc_now() - timedelta(minutes=10)
+        sections = loads(record.sections_json, {})
+        sections["_job"] = {"stream": True, "live_claimed": True}
+        record.sections_json = dumps(sections)
+        db.commit()
+    recovered = threading.Event()
+    monkeypatch.setattr("app.services.platform_service.process_single_analysis", lambda rid: recovered.set())
+    recover_interrupted_live_analyses()
+    assert recovered.wait(2)
+    with SessionLocal() as db:
+        job = loads(db.get(AnalysisRecord, record_id).sections_json, {})["_job"]
+        assert not job["stream"] and not job["live_claimed"]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_live_worker_persists_after_stream_disconnect(client: TestClient, monkeypatch, fail):
+    import io
+
+    from docx import Document
+
+    from app.core.database import SessionLocal
+    from app.models.entities import AnalysisRecord
+    from app.services import analysis_stream
+
+    _register(client)
+    document = Document()
+    for line in ("个人简历", "姓名：测试样例", "教育经历", "示例职业学院 软件技术", "技能特长", "熟悉 Python 和 SQL。"):
+        document.add_paragraph(line)
+    content = io.BytesIO()
+    document.save(content)
+    monkeypatch.setattr("app.api.analysis_routes.dispatch_single_analysis", lambda *args: None)
+    response = client.post("/api/resumes/analyze-direct", json={
+        "filename": "resume.docx", "content_base64": base64.b64encode(content.getvalue()).decode(),
+        "stream": True, "enable_ai": False,
+    })
+    record_id = response.json()["record_id"]
+    release = threading.Event()
+    original = analysis_stream.run_analysis_pipeline
+
+    def delayed(*args, **kwargs):
+        kwargs["event_sink"]("step", {"message": "started"})
+        assert release.wait(5)
+        if fail:
+            raise ValueError("非简历文档")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(analysis_stream, "run_analysis_pipeline", delayed)
+    stream = analysis_stream.iter_live_analysis_and_persist(record_id)
+    assert "event: step" in next(stream)
+    duplicate = analysis_stream.iter_live_analysis_and_persist(record_id)
+    try:
+        assert "event: stream_error" in next(duplicate)
+        assert analysis_stream._live_lock.acquire(blocking=False)
+        analysis_stream._live_lock.release()
+        stream.close()
+        release.set()
+        for _ in range(100):
+            with SessionLocal() as db:
+                record = db.get(AnalysisRecord, record_id)
+                status = record.status
+                error = record.error_message
+            if status != "processing":
+                break
+            time.sleep(0.05)
+        assert status == ("failed" if fail else "success")
+        if fail:
+            assert error == "非简历文档"
+    finally:
+        duplicate.close()
+        stream.close()
+        release.set()
 
 
 def _register(client: TestClient, username: str = "live_stream_user") -> None:
@@ -106,6 +208,7 @@ def test_direct_target_payload_is_ignored_when_matching_disabled(client: TestCli
 
     resume = tmp_path / "new-media-resume.docx"
     doc = Document()
+    doc.add_heading("个人简历", level=0)
     doc.add_paragraph("求职者")
     doc.add_paragraph("新媒体专业")
     doc.add_paragraph("参与校园公众号内容编辑与活动宣传")

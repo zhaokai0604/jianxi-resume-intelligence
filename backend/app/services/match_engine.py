@@ -26,7 +26,7 @@ def match_job(
     profile_name, profile = _select_job_profile(source)
     expected: dict[str, set[str]] = {"must": set(), "nice": set()}
 
-    if profile:
+    if profile and not job_description.strip():
         for word in profile["keywords"]:
             expected["must"].add(word.lower())
 
@@ -71,10 +71,6 @@ def match_job(
             "ats_breakdown": empty_ats,
             "summary": "未提供目标岗位或 JD，岗位匹配仅作通用参考；填写岗位后可获得精准关键词对比。",
         }
-
-    if not expected["must"] and not expected["nice"]:
-        for word in keywords[:12]:
-            expected["nice"].add(word.lower())
 
     matched, missing, hit_sections = _match_keywords(resume, expected, sections=sections)
     all_expected = sorted(expected["must"] | expected["nice"])
@@ -130,13 +126,13 @@ def match_job(
     semantic = {"score": 0.0, "confidence": 0.0, "backend": "disabled", "available": False, "summary": ""}
     if _semantic_enabled() and not hard_blocked:
         semantic = semantic_similarity(text, job_text)
-    # 规则层负责硬约束、证据和解释；正常排序只使用语义分，避免低质量
-    # 规则分通过加权平均污染语义排序。语义不可用时才回退规则分。
+    # 词袋余弦会因简历比职位要求长而显著降低，不能当作岗位胜任度。
+    use_model_score = semantic.get("available") and semantic.get("backend") == "sentence_transformers"
     if hard_blocked:
         score = 0
         match_backend = "rules_blocked"
         score_policy = "hard_constraint_block"
-    elif semantic.get("available"):
+    elif use_model_score:
         score = int(round(float(semantic.get("score") or 0)))
         match_backend = f"semantic_primary:{semantic.get('backend')}"
         score_policy = "semantic_primary_rule_evidence"
@@ -165,7 +161,7 @@ def match_job(
     rule_confidence = round(min(0.95, 0.4 + len(matched) / max(len(all_expected), 1) * 0.55), 2)
     confidence = (
         float(semantic.get("confidence") or 0)
-        if semantic.get("available")
+        if use_model_score
         else rule_confidence
     )
     summary = (
@@ -173,8 +169,8 @@ def match_job(
         f"关键词覆盖率 {match_rate}%（已匹配 {len(matched)}/{len(all_expected)}）。"
         + (
             f" 语义主分 {round(float(semantic.get('score') or 0))}，规则层仅提供证据与缺口。"
-            if semantic.get("available")
-            else " 语义模型不可用，已回退规则分。"
+            if use_model_score
+            else " 按岗位要求覆盖及简历证据计分。"
         )
         + (" 学历等硬约束未通过，已拦截语义排序。" if hard_blocked else "")
         + (f" 核心缺口：{'、'.join(must_missing[:4])}。" if must_missing else "")
@@ -183,8 +179,8 @@ def match_job(
     return {
         "score": score,
         "rule_score": round(float(rule_score), 1),
-        "semantic_score": round(float(semantic.get("score") or 0), 1) if semantic.get("available") else 0,
-        "fuse_alpha": 0.0 if semantic.get("available") else 1.0,
+        "semantic_score": round(float(semantic.get("score") or 0), 1) if use_model_score else 0,
+        "fuse_alpha": 0.0 if use_model_score else 1.0,
         "target_position": target_position,
         "target_source": target_source,
         "profile": profile_name,
@@ -452,6 +448,10 @@ _JD_DOMAIN_TERMS = {
     "需求分析", "竞品分析", "用户研究", "原型设计", "接口开发", "系统开发", "前端开发", "后端开发",
     "数据库", "数据建模", "自动化测试", "性能优化", "风险控制", "客户服务", "供应链管理", "电商运营",
     "短视频运营", "视频剪辑", "文案策划", "拍摄剪辑", "直播运营", "用户画像", "指标体系", "报表开发",
+    "数控编程", "数控车床", "加工中心", "机械识图", "工装夹具", "千分尺", "游标卡尺", "尺寸检测",
+    "设备点检", "设备维护", "故障诊断", "电气接线", "伺服调试", "万用表", "安全操作", "质量检验",
+    "客房服务", "前台接待", "订单处理", "仓储管理", "库存盘点", "分拣配送",
+    "跨班组交接", "客户沟通", "团队协作", "异常反馈", "现场协调",
 }
 
 

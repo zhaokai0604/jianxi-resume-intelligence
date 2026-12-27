@@ -1,8 +1,11 @@
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
+from app.core.env import is_production_like
 
 AI_PROVIDER_OPTIONS = {"deepseek", "openai_compatible"}
 
@@ -23,6 +26,17 @@ def get_ai_runtime_config() -> dict[str, Any]:
     api_url = str(config["api_url"] if "api_url" in config else settings.deepseek_api_url).strip()
     model = str(config["model"] if "model" in config else settings.deepseek_model).strip()
     api_key = str(config["api_key"] if "api_key" in config else settings.deepseek_api_key).strip()
+    if is_production_like():
+        # 生产密钥仅由部署环境提供，外发地址限制为百炼北京兼容接口。
+        api_url = settings.deepseek_api_url.strip()
+        model = settings.deepseek_model.strip()
+        allowed_url = bool(re.fullmatch(
+            r"https://(?:dashscope\.aliyuncs\.com|[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com)/compatible-mode/v1/chat/completions",
+            api_url,
+        ))
+        opted_in = os.getenv("EXTERNAL_AI_ENABLED", "false").lower() == "true"
+        api_key = settings.deepseek_api_key.strip() if opted_in and allowed_url else ""
+        provider = "openai_compatible" if allowed_url else "deepseek"
     return {
         "provider": provider,
         "api_url": api_url,
@@ -35,6 +49,8 @@ def get_ai_runtime_config() -> dict[str, Any]:
 
 
 def update_ai_runtime_config(payload: dict[str, Any]) -> dict[str, Any]:
+    if is_production_like():
+        raise ValueError("生产环境的 AI 配置由服务器环境变量管理")
     runtime_config = load_runtime_config()
     ai_config = runtime_config.get("ai", {})
     if not isinstance(ai_config, dict):

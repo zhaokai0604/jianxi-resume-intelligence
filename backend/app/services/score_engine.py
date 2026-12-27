@@ -6,57 +6,18 @@ import re
 from typing import Any
 
 WEIGHTS = {
-    "content_completeness": 0.20,
-    "experience_match": 0.20,
-    "language_professionalism": 0.15,
-    "format_standardization": 0.10,
-    "highlight_strength": 0.15,
-    "job_match": 0.20,
+    "content_completeness": 0.15,
+    "experience_match": 0.35,
+    "language_professionalism": 0.07,
+    "format_standardization": 0.03,
+    "highlight_strength": 0.05,
+    "job_match": 0.35,
 }
 
 # 岗位类型权重模板（阶段二：按岗位切换评分权重）
 WEIGHT_TEMPLATES: dict[str, dict[str, float]] = {
-    "default": dict(WEIGHTS),
-    "数据分析": {
-        "content_completeness": 0.15,
-        "experience_match": 0.20,
-        "language_professionalism": 0.10,
-        "format_standardization": 0.10,
-        "highlight_strength": 0.20,
-        "job_match": 0.25,
-    },
-    "产品经理": {
-        "content_completeness": 0.15,
-        "experience_match": 0.25,
-        "language_professionalism": 0.15,
-        "format_standardization": 0.10,
-        "highlight_strength": 0.15,
-        "job_match": 0.20,
-    },
-    "前端开发": {
-        "content_completeness": 0.10,
-        "experience_match": 0.25,
-        "language_professionalism": 0.10,
-        "format_standardization": 0.10,
-        "highlight_strength": 0.15,
-        "job_match": 0.30,
-    },
-    "后端开发": {
-        "content_completeness": 0.10,
-        "experience_match": 0.25,
-        "language_professionalism": 0.10,
-        "format_standardization": 0.10,
-        "highlight_strength": 0.15,
-        "job_match": 0.30,
-    },
-    "新媒体运营": {
-        "content_completeness": 0.15,
-        "experience_match": 0.20,
-        "language_professionalism": 0.15,
-        "format_standardization": 0.10,
-        "highlight_strength": 0.25,
-        "job_match": 0.15,
-    },
+    name: dict(WEIGHTS)
+    for name in ("default", "数据分析", "产品经理", "前端开发", "后端开发", "新媒体运营")
 }
 
 
@@ -85,6 +46,22 @@ SECTION_LABELS = {
 
 ACTION_WORDS = ["负责", "主导", "参与", "协助", "设计", "开发", "运营", "策划", "优化", "分析", "搭建", "完成", "推进", "落地", "复盘"]
 RESULT_WORDS = ["提升", "增长", "降低", "减少", "完成", "达成", "获得", "荣获", "获评", "被评", "排名", "播放", "阅读", "转化", "粉丝", "点赞", "收藏"]
+TASK_RE = re.compile(
+    r"使用|操作|编写|制作|调试|检测|复测|排查|维护|装配|测量|巡检|接待|交付|记录|核对|检验|处理|"
+    r"\b(?:built|implemented|tested|operated|inspected|repaired|documented|developed)\b",
+    re.I,
+)
+OUTCOME_RE = re.compile(
+    r"验收|交付|产出|复测|上线|发布|归档|通过质检|恢复运行|故障排除|形成.{1,20}(记录|报告|清单|规范)|"
+    r"\b(?:delivered|deployed|approved|published|resolved|restored)\b",
+    re.I,
+)
+SOFT_ACTION_RE = re.compile(
+    r"与.{1,18}(?:核对|沟通|协作|确认|协调)|向.{1,18}(?:反馈|汇报|交接|说明)|"
+    r"协调.{2,}|交接.{2,}|轮班.{0,12}复核|协同.{2,}|小组.{0,12}分工|严格按.{1,16}(标准|规程)|"
+    r"\b(?:coordinated with|collaborated with|handed over|reported to)\b",
+    re.I,
+)
 VAGUE_WORDS = ["很多", "比较", "非常", "一些", "各种", "良好", "较强", "熟悉相关", "有一定"]
 # 这些行本身不是「职责证据」，不应按「缺量化」打低信噪比
 EDUCATION_LINE_RE = re.compile(r"(就读|毕业于|教育背景|大学|学院|专业|本科|专科|大专|硕士|博士|高职|学历|主修)")
@@ -122,11 +99,11 @@ DATE_RE = re.compile(r"(?:20\d{2}|19\d{2})[./年-]?\s*(?:0?[1-9]|1[0-2])?")
 def label_for_score(key: str) -> str:
     return {
         "content_completeness": "内容完整性",
-        "experience_match": "经历相关性",
+        "experience_match": "岗位胜任证据",
         "language_professionalism": "语言专业性",
         "format_standardization": "格式规范性",
-        "highlight_strength": "亮点量化程度",
-        "job_match": "岗位语义匹配",
+        "highlight_strength": "成果可验证性",
+        "job_match": "目标岗位匹配",
     }[key]
 
 
@@ -157,15 +134,17 @@ def build_evidence(
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     experience_lines = _experience_lines(sections, structured)
     metric_lines = [line for line in experience_lines if METRIC_RE.search(line)]
-    action_lines = [line for line in experience_lines if _contains_any(line, ACTION_WORDS)]
-    result_lines = [line for line in experience_lines if _contains_any(line, RESULT_WORDS)]
-    # 仅对「职责描述」要求可验证产出；教育/特长/获奖/纯头衔不进弱经历
+    hard_lines = [line for line in experience_lines if TASK_RE.search(line)]
+    soft_lines = [line for line in experience_lines if SOFT_ACTION_RE.search(line)]
+    action_lines = [line for line in experience_lines if TASK_RE.search(line) or _contains_any(line, ACTION_WORDS)]
+    result_lines = [line for line in experience_lines if OUTCOME_RE.search(line) or _contains_any(line, RESULT_WORDS)]
     weak_experience_lines = [
         line for line in experience_lines
         if _is_quantifiable_duty_line(line)
         and 12 <= len(line) <= 110
-        and not METRIC_RE.search(line)
-        and not _contains_any(line, RESULT_WORDS)
+        and line not in result_lines
+        and line not in hard_lines
+        and line not in soft_lines
     ][:5]
     role_title_lines = [
         line for line in experience_lines
@@ -181,7 +160,6 @@ def build_evidence(
     domain_signal_lines = [line for line in lines if _contains_any(line, DOMAIN_SIGNAL_WORDS)][:6]
     low_snr_zones = _build_low_snr_zones(weak_experience_lines, vague_lines, role_title_lines, experience_lines)
     evidence_confidence = _evidence_confidence(
-        metric_line_count=len(metric_lines),
         result_line_count=len(result_lines),
         weak_count=len(weak_experience_lines),
         vague_count=len(vague_lines),
@@ -189,6 +167,10 @@ def build_evidence(
     )
     section_counts = {key: len(value) for key, value in sections.items()}
     missing_sections = [key for key in ["basic_info", "education", "internship", "projects", "skills"] if not sections.get(key)]
+    if experience_lines:
+        missing_sections = [key for key in missing_sections if key not in {"internship", "projects"}]
+    if hard_lines and "skills" in missing_sections:
+        missing_sections.remove("skills")
     return {
         "section_counts": section_counts,
         "missing_sections": missing_sections,
@@ -196,6 +178,8 @@ def build_evidence(
         "metric_line_count": len(metric_lines),
         "action_line_count": len(action_lines),
         "result_line_count": len(result_lines),
+        "hard_skill_evidence": hard_lines[:3],
+        "soft_skill_evidence": soft_lines[:3],
         "date_line_count": len([line for line in lines if DATE_RE.search(line)]),
         "long_lines": long_lines,
         "vague_lines": vague_lines,
@@ -218,6 +202,8 @@ def score_resume(
     *,
     target_source_override: str | None = None,
     allow_detected: bool = True,
+    frozen_weights: dict[str, float] | None = None,
+    frozen_template: str = "",
 ) -> dict[str, Any]:
     from app.services.match_engine import match_job
 
@@ -247,15 +233,26 @@ def score_resume(
         sections=sections,
         structured=structured if isinstance(structured, dict) else None,
     )
-    weights, weight_template = resolve_weights(match_result.get("profile") or "")
+    weights, weight_template = (
+        (frozen_weights, frozen_template or "default")
+        if frozen_weights else resolve_weights(match_result.get("profile") or "")
+    )
+    if not frozen_weights and not match_result.get("score_policy"):
+        # 目标或职位要求缺失时，匹配接口的占位分不参与综合评分。
+        weights = {key: value for key, value in weights.items() if key != "job_match"}
+        if not any(weights.values()):
+            weights = {key: value for key, value in WEIGHTS.items() if key != "job_match"}
+        weight_sum = sum(weights.values())
+        weights = {key: value / weight_sum for key, value in weights.items()}
     scores = {
         "content_completeness": _score_completeness(sections, evidence, parse_quality),
-        "experience_match": _score_experience(sections, evidence, parse_quality),
+        "experience_match": _score_experience(evidence, parse_quality),
         "language_professionalism": _score_language(evidence, parse_quality),
         "format_standardization": _score_format(text, sections),
         "highlight_strength": _score_highlights(evidence, parse_quality),
-        "job_match": match_result["score"],
     }
+    if "job_match" in weights:
+        scores["job_match"] = match_result["score"]
     scores, low_snr_penalty = _apply_low_snr_penalty(scores, evidence, match_result)
     total = round(sum(scores[key] * weights[key] for key in weights), 1)
     scores, total, score_reliability = _apply_parse_quality_policy(scores, total, parse_quality)
@@ -309,44 +306,30 @@ def _evidence_coverage(
 
 
 def _score_completeness(sections: dict[str, list[str]], evidence: dict[str, Any], parse_quality: str) -> int:
-    required = ["basic_info", "education", "internship", "projects", "skills"]
-    score = 35
-    for key in required:
-        count = len(sections.get(key, []))
-        if count >= 4:
-            score += 13
-        elif count > 0:
-            score += 8
-    if sections.get("awards"):
-        score += 4
-    if sections.get("campus"):
-        score += 3
+    score = 45
+    score += 10 if sections.get("basic_info") else 0
+    score += 12 if sections.get("education") else 0
+    score += 22 if evidence["experience_line_count"] else 0
+    score += 11 if sections.get("skills") or evidence["hard_skill_evidence"] else 0
     if parse_quality == "low":
         score = min(score, 52)
-    if len(evidence["missing_sections"]) >= 3 and parse_quality != "low":
-        score -= 8
     return _clamp(score)
 
 
-def _score_experience(sections: dict[str, list[str]], evidence: dict[str, Any], parse_quality: str) -> int:
-    score = 42
-    score += min(evidence["experience_line_count"], 12) * 3
-    score += min(evidence["action_line_count"], 6) * 4
-    score += min(evidence["metric_line_count"], 5) * 6
-    score += min(evidence["result_line_count"], 5) * 4
-    if sections.get("internship") and sections.get("projects"):
-        score += 6
-    if evidence["experience_line_count"] == 0 and parse_quality != "low":
-        score -= 12
+def _score_experience(evidence: dict[str, Any], parse_quality: str) -> int:
+    score = 35
+    score += min(evidence["experience_line_count"], 3) * 4
+    score += min(evidence["action_line_count"], 3) * 5
+    score += min(len(evidence["hard_skill_evidence"]), 2) * 10
+    score += min(len(evidence["soft_skill_evidence"]), 2) * 4
+    score += min(evidence["result_line_count"], 2) * 5
     if parse_quality == "low":
         score = min(score, 50)
     return _clamp(score)
 
 
 def _score_language(evidence: dict[str, Any], parse_quality: str) -> int:
-    score = 62
-    score += min(evidence["action_line_count"], 7) * 4
-    score += min(evidence["result_line_count"], 4) * 3
+    score = 92
     score -= min(len(evidence["vague_lines"]), 5) * 5
     score -= min(len(evidence["long_lines"]), 5) * 3
     if parse_quality == "low":
@@ -375,13 +358,9 @@ def _score_format(text: str, sections: dict[str, list[str]]) -> int:
 
 
 def _score_highlights(evidence: dict[str, Any], parse_quality: str) -> int:
-    score = 45
-    score += min(evidence["metric_line_count"], 6) * 7
-    score += min(evidence["result_line_count"], 5) * 5
-    if evidence["sample_metric_lines"]:
-        score += 6
-    if not evidence["sample_metric_lines"] and parse_quality != "low":
-        score -= 8
+    score = 50 + min(evidence["result_line_count"], 3) * 15
+    if evidence["metric_line_count"] and evidence["result_line_count"]:
+        score += 5
     if parse_quality == "low":
         score = min(score, 50)
     return _clamp(score)
@@ -532,7 +511,6 @@ def _build_low_snr_zones(
 
 def _evidence_confidence(
     *,
-    metric_line_count: int,
     result_line_count: int,
     weak_count: int,
     vague_count: int,
@@ -540,7 +518,7 @@ def _evidence_confidence(
 ) -> float:
     if experience_count <= 0:
         return 0.4
-    strength = min(metric_line_count, 4) * 0.12 + min(result_line_count, 3) * 0.08
+    strength = min(result_line_count, 3) * 0.12
     penalty = min(weak_count, 4) * 0.07 + min(vague_count, 3) * 0.05
     return round(max(0.2, min(0.95, 0.55 + strength - penalty)), 2)
 
@@ -550,7 +528,7 @@ def _apply_low_snr_penalty(
     evidence: dict[str, Any],
     match_result: dict[str, Any],
 ) -> tuple[dict[str, int], dict[str, Any]]:
-    """相关性较高但证据置信度低时强制扣分（贴合 HR：宁愿信数据，不信散文）。"""
+    """仅在经历缺少任务细节且整体证据偏弱时调整评分。"""
     updated = dict(scores)
     confidence = float(evidence.get("evidence_confidence") or 0.5)
     low_zones = evidence.get("low_snr_zones") or []

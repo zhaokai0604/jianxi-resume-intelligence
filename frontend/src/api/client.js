@@ -103,6 +103,40 @@ export async function fetchCurrentUser() {
   return request('/auth/me')
 }
 
+export const employmentApi = {
+  conversations: () => request('/employment/conversations'),
+  create: () => request('/employment/conversations', { method: 'POST' }),
+  detail: (id) => request(`/employment/conversations/${id}`),
+  rename: (id, title) => employmentJson(`/conversations/${id}`, 'PATCH', { title }),
+  deleteConversation: (id, memories) => request(`/employment/conversations/${id}?remove_memories=${memories}`, { method: 'DELETE' }),
+  memories: () => request('/employment/memories'),
+  saveMemory: (payload) => employmentJson('/memories', 'PUT', payload),
+  memorySetting: (enabled) => employmentJson('/memories/settings', 'PUT', { enabled }),
+  editCheckpoint: (id, payload) => employmentJson(`/memories/checkpoints/${id}`, 'PUT', payload),
+  deleteCheckpoint: (id) => request(`/employment/memories/checkpoints/${id}`, { method: 'DELETE' }),
+  deleteMemory: (id) => request(`/employment/memories${id ? '/' + id : ''}`, { method: 'DELETE' }),
+  send: (id, payload) => employmentJson(`/conversations/${id}/turns`, 'POST', payload),
+  document: async (file) => ({
+    filename: file.name, content_base64: await fileToBase64(file), confirmed_public_or_deidentified: true,
+  }),
+  artifactUrl: (id, turnId, format) => `${API_BASE}/employment/conversations/${id}/turns/${turnId}/${format}`,
+  reassess: async (id, file, baseRecordId, requestKey) => employmentJson(`/conversations/${id}/reassessments`, 'POST', {
+    request_key: requestKey, filename: file.name, base_record_id: baseRecordId, content_base64: await fileToBase64(file),
+  }),
+  retry: (id, turnId) => request(`/employment/conversations/${id}/turns/${turnId}/retry`, { method: 'POST' }),
+  skills: () => request('/employment/skills'),
+  saveSkill: (payload) => employmentJson('/skills', 'PUT', payload),
+  previewSkill: (definition) => employmentJson('/skills/preview', 'POST', { definition }),
+}
+
+function employmentJson(path, method, payload) {
+  return request(`/employment${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function fetchHealth() {
   return request('/health', { timeoutMs: 8000 })
 }

@@ -1,16 +1,63 @@
 """文档接入层：统一简历文件读取入口。"""
 
+import re
 from pathlib import Path
 
-from app.services.parser import parse_resume
+from app.services.parser import SECTION_PATTERNS, SECTION_PATTERNS_EN, parse_resume
 from app.services.pipeline_utils import CORE_SECTION_KEYS, SECTION_DISPLAY_ORDER, label_for_section, normalize_sections
 from app.services.structured_extract import extract_structured_profile
+
+RESUME_TITLE = re.compile(r"^(?:个人|求职|应聘|中文|英文|我的)?简历$|^(?:resume|résumé|cv|curriculum vitae)$", re.I)
+OTHER_DOCUMENT_TITLE = re.compile(
+    r"(?:会议纪要|会议记录|实验报告|分析报告|工作报告|测试报告|调研报告|项目报告|报告|申请表|通知|"
+    r"公告|邀请函|合同|协议|发票|报价单|岗位说明书|招聘简章|招聘启事|招聘公告|职位描述|"
+    r"课程作业|毕业论文|推荐信|求职信|自荐信|计划书|策划案|策划书|策划方案|方案|说明书|成绩单|证书|学籍在线验证报告)$|"
+    r"^(?:job description|meeting minutes|invoice|cover letter|transcript|project report)\b",
+    re.I,
+)
+PLAN_HEADINGS = re.compile(
+    r"^(?:[一二三四五六七八九十\d]+[、.．）)\s]+)?"
+    r"(活动背景|活动目的|活动目标|活动时间|活动地点|活动对象|活动流程|活动内容|"
+    r"活动预算|经费预算|人员分工|应急预案|主办单位|承办单位)(?=$|\s|[：:])"
+)
+
+
+def validate_resume_document(parsed: dict, sections: dict[str, list[str]]) -> None:
+    lines = [line.strip() for line in str(parsed.get("raw_text") or "").splitlines() if line.strip()]
+    if sum(character.isalnum() for line in lines for character in line) < 20:
+        raise ValueError("正文提取不足，无法确认是否为简历。请上传有可选中文字的 PDF 或 DOCX。")
+    headings = [re.sub(r"^[#\s]+|[：:\s]+$", "", line) for line in lines[:8]]
+    first_resume_title = next((index for index, heading in enumerate(headings) if RESUME_TITLE.fullmatch(heading)), len(headings))
+    section_titles = {alias.casefold() for aliases in (*SECTION_PATTERNS.values(), *SECTION_PATTERNS_EN.values())
+                      for alias in aliases}
+    other_title = any(heading.casefold() not in section_titles and OTHER_DOCUMENT_TITLE.search(heading) and len(heading) <= 55
+                      for heading in headings[:first_resume_title][:5])
+    plan_sections = {match.group(1) for line in lines if (match := PLAN_HEADINGS.match(line))}
+    if other_title or (len(plan_sections) >= 3 and first_resume_title == len(headings)):
+        raise ValueError("文件内容更像报告、通知、合同或其他文档，请上传个人求职简历。")
+    groups = (
+        bool(sections.get("education")),
+        any(sections.get(key) for key in ("internship", "projects", "campus")),
+        bool(sections.get("skills")),
+    )
+    contact = parsed.get("contact_entities") or {}
+    identity = bool(parsed.get("name_hint") or contact.get("email") or contact.get("phone"))
+    has_intent = bool(re.search(r"求职意向|应聘岗位|career objective|target position", "\n".join(lines[:12]), re.I))
+    if any(groups) and (
+        first_resume_title < len(headings)
+        or (identity and (sum(groups) >= 2 or has_intent))
+        or (sum(groups) >= 2 and has_intent)
+        or all(groups)
+    ):
+        return
+    raise ValueError("未识别到足够的简历结构。请确认文件包含个人信息或求职意向，以及教育、技能或实践经历。")
 
 
 def ingest_resume(path: Path) -> dict:
     """解析简历并返回平台标准结构。"""
     parsed = parse_resume(path)
     sections = normalize_sections(parsed.get("sections", {}))
+    validate_resume_document(parsed, sections)
     parsed["sections"] = sections
     warnings = parsed.get("parse_warnings") or parsed.get("warnings", [])
     quality = parsed.get("parse_quality", "medium")

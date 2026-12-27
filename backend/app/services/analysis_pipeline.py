@@ -13,6 +13,7 @@ from time import perf_counter
 from typing import Any
 
 from app.api.serializers import job_profile_payload
+from app.core.env import is_production_like
 from app.models.entities import JobProfile
 from app.services.document_ingest import ingest_resume
 from app.services.job_market import select_job_for_resume
@@ -32,7 +33,7 @@ def resolve_job_inputs(target_position: str, job_description: str, profile: JobP
     description = job_description.strip()
     if profile:
         position = profile.target_position or position or profile.name
-        description = profile.requirement_summary or description or profile.description
+        description = description or profile.requirement_summary or profile.description
     return position, description
 
 
@@ -40,6 +41,11 @@ def resolve_effective_ai(enable_ai: bool, parse_quality: str, batch_file_count: 
     """Return whether a background AI enhancement request should be attempted."""
     if not enable_ai:
         return False, None
+    if is_production_like():
+        from app.services.runtime_config import get_ai_runtime_config
+
+        if not get_ai_runtime_config()["api_key_configured"]:
+            return False, None
     if parse_quality == "low":
         return False, "正文提取不足，已跳过 AI 增强；请改用可选中文本的 DOCX 或文字版 PDF。"
     if batch_file_count > 8:
@@ -56,6 +62,7 @@ def run_analysis_pipeline(
     *,
     batch_file_count: int = 1,
     event_sink: EventSink | None = None,
+    fixed_basis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     def emit(event: str, data: dict[str, Any] | None = None) -> None:
         if event_sink:
@@ -81,7 +88,7 @@ def run_analysis_pipeline(
                 },
             )
     structured = parsed.get("structured") if isinstance(parsed.get("structured"), dict) else {}
-    market_match = select_job_for_resume(
+    market_match = {} if fixed_basis is not None else select_job_for_resume(
         str(parsed.get("raw_text") or ""),
         parsed.get("sections") if isinstance(parsed.get("sections"), dict) else {},
         target_position,
@@ -90,9 +97,14 @@ def run_analysis_pipeline(
     user_supplied_position = bool(str(target_position or "").strip())
     user_supplied_jd = bool(str(job_description or "").strip())
     user_supplied_target = user_supplied_position or user_supplied_jd
-    # 只有用户明确写了「目标岗位名」才允许采用岗位库标题；
-    # 空表单 / 仅粘贴 JD：绝不把推荐岗自动写成分析目标（避免被标成「手动输入」）。
-    adopt_market = bool(user_supplied_position and market_match.get("matched"))
+    # 岗位库只为同名岗位补充缺失的职位要求。相关岗位保留为推荐。
+    market_title = str(market_match.get("target_position") or "").strip()
+    adopt_market = bool(
+        user_supplied_position
+        and not user_supplied_jd
+        and market_match.get("matched")
+        and "".join(market_title.casefold().split()) == "".join(target_position.casefold().split())
+    )
     related_jobs = list(market_match.get("related_jobs") or [])[:5]
 
     if not user_supplied_position:
@@ -106,8 +118,7 @@ def run_analysis_pipeline(
             job_description = ""
 
     if adopt_market:
-        target_position = str(market_match.get("target_position") or target_position)
-        job_description = str(market_match.get("job_description") or job_description)
+        job_description = str(market_match.get("job_description") or "")
         market_match = {
             **market_match,
             "adopted_as_target": True,
@@ -115,22 +126,15 @@ def run_analysis_pipeline(
             "related_jobs": related_jobs,
         }
     else:
-        warning = str(market_match.get("quality_warning") or "").strip()
         if not user_supplied_target:
             warning = (
                 "未选择目标岗位：已按简历给出相似岗位推荐，未自动采用。"
                 "可在结果中点击推荐岗位，查看该岗专属评价。"
             )
-        elif user_supplied_jd and not user_supplied_position:
-            warning = (
-                (warning + " " if warning else "")
-                + "已按您粘贴的 JD 做匹配；未自动改写为目标库岗位名。"
-            ).strip()
-        elif not market_match.get("matched"):
-            warning = (
-                (warning + " " if warning else "")
-                + "岗位库未命中，仍按您填写的目标岗做通用匹配。"
-            ).strip()
+        elif user_supplied_jd:
+            warning = "本次采用您提供的岗位要求，相关岗位仅供参考。"
+        else:
+            warning = "岗位库暂无同名职位要求，本次保留您填写的岗位名称。"
         market_match = {
             "matched": False,
             "fallback_used": True,
@@ -190,13 +194,15 @@ def run_analysis_pipeline(
             },
         )
 
-    emit("step", {"step": "score", "message": "正在计算六维评分、语义匹配与低信噪比…"})
+    emit("step", {"step": "score", "message": "正在核对岗位胜任证据与目标岗位要求…"})
     rules_started = perf_counter()
     result = analyze_resume(
         parsed,
         target_position,
         job_description,
         allow_detected=user_supplied_position,
+        frozen_weights=fixed_basis.get("weights") if fixed_basis is not None else None,
+        frozen_template=fixed_basis.get("template", "") if fixed_basis is not None else "",
     )
     # 最终安全闸：未填写目标岗位时，不能让解析出的「求职意向」重新成为采用岗位。
     # 这层保护防止后续评分/解析模块改动时再次出现静默套岗。
@@ -209,11 +215,14 @@ def run_analysis_pipeline(
             result_match["target_position"] = ""
             result_match["target_source"] = "generic"
             result_match["profile"] = "generic"
-            result_match["summary"] = "未指定目标岗位，本次仅进行通用简历分析；下方岗位仅供推荐，不会自动套用。"
+            if not user_supplied_jd:
+                result_match["summary"] = "未指定岗位要求，综合分按简历本身的证据计算。下方岗位可供选择。"
     result["job_market_match"] = market_match
     match_result = result.get("match_result", {}) if isinstance(result.get("match_result"), dict) else {}
     sections = result.get("sections", {}) if isinstance(result.get("sections"), dict) else parsed.get("sections", {}) or {}
     evidence = result.get("evidence", {}) if isinstance(result.get("evidence"), dict) else {}
+    missing_sections = evidence.get("missing_sections", parsed.get("missing_sections", []))
+    result["missing_sections"] = missing_sections
     resolved_target = str(result.get("target_position", target_position) or target_position)
 
     for word in (match_result.get("matched_keywords") or [])[:8]:
@@ -228,7 +237,7 @@ def run_analysis_pipeline(
                 "rule_score": match_result.get("rule_score"),
                 "message": (
                     f"语义分 {match_result.get('semantic_score')}，"
-                    f"规则分 {match_result.get('rule_score')}，融合后 {match_result.get('score')}"
+                    f"规则证据参考分 {match_result.get('rule_score')}"
                 ),
             },
         )
@@ -243,7 +252,7 @@ def run_analysis_pipeline(
                 },
             )
 
-    emit("step", {"step": "optimize", "message": "正在生成基于初稿的优化稿…"})
+    emit("step", {"step": "optimize", "message": "正在生成诊断报告与修改建议…"})
     rewrite_preview = build_rewrite_preview(sections, match_result, evidence, resolved_target)
     skill_graph = build_skill_graph_hints(
         str(parsed.get("raw_text") or ""),
@@ -257,6 +266,8 @@ def run_analysis_pipeline(
         rewrite_preview,
         sections,
         skill_hints=skill_graph.get("hints") or [],
+        target_position=resolved_target,
+        job_description=job_description,
     )
     result["rewrite_preview"] = rewrite_preview
     result["skill_graph"] = skill_graph
@@ -297,6 +308,15 @@ def run_analysis_pipeline(
     sections_payload["_parse_warnings"] = result.get("parse_warnings", parsed.get("parse_warnings", []))
     sections_payload["_structured_suggestions"] = result.get("structured_suggestions", [])
     sections_payload["_weight_template"] = result.get("weight_template", "default")
+    sections_payload["_weights_used"] = result.get("weights_used", {})
+    sections_payload["_evaluation_basis"] = {
+        "position": target_position,
+        "description": job_description,
+        "weights": result.get("weights_used", {}),
+        "template": result.get("weight_template", "default"),
+    }
+    if fixed_basis and fixed_basis.get("requirement_source"):
+        sections_payload["_evaluation_basis"]["requirement_source"] = fixed_basis["requirement_source"]
     sections_payload["_score_reliability"] = result.get("score_reliability", "normal")
     sections_payload["_layout_complexity"] = result.get("layout_complexity", parsed.get("layout_complexity", 0.0))
     sections_payload["_evidence_coverage"] = result.get("evidence_coverage", 0.0)
@@ -308,7 +328,7 @@ def run_analysis_pipeline(
     sections_payload["_entities"] = parsed.get("entities", {})
     sections_payload["_job_market_match"] = market_match
     sections_payload["_structured"] = structured
-    sections_payload["_missing_sections"] = parsed.get("missing_sections", [])
+    sections_payload["_missing_sections"] = missing_sections
     sections_payload["_rewrite_preview"] = rewrite_preview
     sections_payload["_skill_graph"] = skill_graph
     sections_payload["_low_snr_zones"] = result.get("low_snr_zones") or evidence.get("low_snr_zones") or []
@@ -322,7 +342,7 @@ def run_analysis_pipeline(
         result.get("structured_suggestions", []),
         match_result,
         str(result.get("parse_quality", "medium")),
-        parsed.get("missing_sections", []),
+        missing_sections,
         result.get("diagnosis", []),
     )
     total_ms = (perf_counter() - pipeline_started) * 1000

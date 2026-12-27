@@ -1,4 +1,4 @@
-# Jianxi Resume Intelligence / Resume Analysis & Evaluation Platform
+# Zhitu Zhizhen / AI Resume Diagnosis and Job Guidance for Vocational Students
 
 [中文](README.md) | [English](README_EN.md)
 
@@ -6,14 +6,14 @@
 
 > A 2026 national-finals qualifying project in the University Student Data Elements Literacy Competition, maintained as an open-source software project.
 
-Jianxi Resume Intelligence is a full-stack platform for structured resume ingestion, evidence-aware evaluation, job matching, document delivery, and aggregated teaching insights. The repository is written for users, deployers, and contributors rather than as a competition presentation.
+Zhitu Zhizhen is a platform for vocational students and career advisers. It checks whether uploads are resumes before extracting evidence, assessing job fit, and exporting a side-by-side DOCX revision.
 
 > The system is a decision-support tool, not an automated hiring decision system. Scores and matching results require human review.
 
 ## Highlights
 
 - Parse Word/PDF resumes, with optional OCR, structured extraction, and SSE progress events.
-- Evaluate resumes across six dimensions while separating pipeline completion, text readability, and analysis reliability.
+- Weight demonstrated competencies and target-job alignment most heavily. General assessments exclude target-job alignment when there are no comparable requirements.
 - Match a resume to a job profile with rules, evidence, and optional semantic retrieval.
 - Produce a revised DOCX and an explainable diff without inventing candidate experience.
 - Provide separate student, teacher, and administrator surfaces; teacher views use aggregation rather than resume body text.

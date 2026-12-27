@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import secrets
 import time
@@ -77,12 +78,29 @@ class GuestSessionMiddleware(BaseHTTPMiddleware):
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    yield
+    task = None
+    if is_production_like():
+        from app.services.analysis_stream import recover_interrupted_live_analyses
+
+        async def recover_loop():
+            while True:
+                try:
+                    recover_interrupted_live_analyses()
+                except Exception:
+                    logger.exception("流式分析任务恢复失败")
+                await asyncio.sleep(60)
+
+        task = asyncio.create_task(recover_loop())
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
 
 
 app = FastAPI(
-    title="简析智评——大学生简历诊断与求职成长平台",
-    description="高校学生求职简历分析与优化平台",
+    title=settings.app_name,
+    description="职业院校技能型岗位简历诊断、岗位匹配与就业指导",
     version=settings.app_version,
     lifespan=lifespan,
 )
@@ -105,13 +123,27 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     detail = "服务器内部错误，请稍后重试。" if is_production_like() else str(exc) or "服务器内部错误"
     return JSONResponse(status_code=500, content={"detail": detail, "request_id": request_id})
 
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
+        )
+        return response
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
 )
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(GuestSessionMiddleware)
 app.add_middleware(RequestLoggingMiddleware)
 app.add_middleware(RequestIdMiddleware)
