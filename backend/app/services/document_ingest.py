@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from app.services.parser import parse_resume
+from app.services.parser import SECTION_PATTERNS, SECTION_PATTERNS_EN, parse_resume
 from app.services.pipeline_utils import CORE_SECTION_KEYS, SECTION_DISPLAY_ORDER, label_for_section, normalize_sections
 from app.services.structured_extract import extract_structured_profile
 
@@ -28,7 +28,9 @@ def validate_resume_document(parsed: dict, sections: dict[str, list[str]]) -> No
         raise ValueError("正文提取不足，无法确认是否为简历。请上传有可选中文字的 PDF 或 DOCX。")
     headings = [re.sub(r"^[#\s]+|[：:\s]+$", "", line) for line in lines[:8]]
     first_resume_title = next((index for index, heading in enumerate(headings) if RESUME_TITLE.fullmatch(heading)), len(headings))
-    other_title = any(OTHER_DOCUMENT_TITLE.search(heading) and len(heading) <= 55
+    section_titles = {alias.casefold() for aliases in (*SECTION_PATTERNS.values(), *SECTION_PATTERNS_EN.values())
+                      for alias in aliases}
+    other_title = any(heading.casefold() not in section_titles and OTHER_DOCUMENT_TITLE.search(heading) and len(heading) <= 55
                       for heading in headings[:first_resume_title][:5])
     plan_sections = {match.group(1) for line in lines if (match := PLAN_HEADINGS.match(line))}
     if other_title or (len(plan_sections) >= 3 and first_resume_title == len(headings)):

@@ -1471,6 +1471,15 @@ def apply_recommended_job(
         result.get("diagnosis", []),
     )
 
+    sections_payload["_evaluation_basis"] = {
+        "position": position,
+        "description": description,
+        "weights": result.get("weights_used", {}),
+        "template": result.get("weight_template", "default"),
+        "requirement_source": {"title": position, "url": job.get("source_url") or "", "type": "已核验招聘"},
+    }
+    sections_payload["_weights_used"] = result.get("weights_used", {})
+    sections_payload["_weight_template"] = result.get("weight_template", "default")
     sections_payload["_job_market_match"] = market_match
     sections_payload["_rewrite_preview"] = rewrite_preview
     sections_payload["_skill_graph"] = skill_graph

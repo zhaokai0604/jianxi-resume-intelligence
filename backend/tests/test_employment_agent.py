@@ -136,6 +136,9 @@ def test_model_selects_tools_for_document_and_remembers_turn(client, monkeypatch
         ("search_public_jobs", {"position": "软件测试"}),
         ("read_diagnosis", {"position": "软件测试", "requirements": "执行功能测试、记录缺陷"}),
         ("export_word", {"title": "岗位对照", "body": "## 下一步\n- 补充实际覆盖的模块"}),
+        ("export_xlsx", {"title": "岗位表", "summary": "岗位对照表", "sheets": [
+            {"name": "岗位", "columns": ["岗位"], "rows": [["软件测试"]]},
+        ]}),
         None,
     ])
     transcripts = []
@@ -152,7 +155,7 @@ def test_model_selects_tools_for_document_and_remembers_turn(client, monkeypatch
 
     monkeypatch.setattr(employment_model, "model_completion", completion)
     path = f'/api/employment/conversations/{client.post("/api/employment/conversations").json()["id"]}'
-    request = {"request_key": str(uuid4()), "text": "阅读文档、联网找岗位并导出 Word。", "record_id": record_id,
+    request = {"request_key": str(uuid4()), "text": "阅读文档、联网找岗位并导出 Word 和 Excel。", "record_id": record_id,
                "attachment": {"filename": "岗位.txt", "confirmed_public_or_deidentified": True,
                               "content_base64": base64.b64encode("执行测试\n邮件：sample@example.org".encode()).decode()}}
     assert client.post(f"{path}/turns", json=request).status_code == 202
@@ -164,6 +167,7 @@ def test_model_selects_tools_for_document_and_remembers_turn(client, monkeypatch
     all_inputs = dumps(transcripts)
     assert "在门店商城实训中记录3个缺陷" not in all_inputs and "sample@example.org" not in all_inputs
     word_path = f"{path}/turns/{first['id']}/word"
+    assert client.get(f"{path}/turns/{first['id']}/xlsx").status_code == 200
     doc = Document(BytesIO(client.get(word_path).content))
     assert any("补充实际覆盖的模块" in paragraph.text for paragraph in doc.paragraphs)
     assert any("https://example.org/position" in paragraph.text for paragraph in doc.paragraphs)

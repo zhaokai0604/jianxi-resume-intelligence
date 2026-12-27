@@ -36,6 +36,14 @@ RECRUITMENT_LOOKUP = re.compile(
     r"|(?:哪家|哪些|几家).{0,12}公司.{0,12}(?:在招|招人|招聘|简章)"
 )
 FILE_REQUEST = re.compile(r"下载|导出|生成.{0,12}(?:文件|文档|报告|清单)|做成(?:.{0,10}文件|文档|报告|表格)|Word|Excel|PPT|PowerPoint|幻灯片|\.(?:docx|xlsx|pptx)", re.I)
+
+
+def requested_exports(message):
+    if not re.search(r"生成|导出|制作|做成|下载|输出|提供|整理成|给我", message):
+        return set()
+    patterns = {"export_word": r"\bWord\b|\.docx\b", "export_xlsx": r"\bExcel\b|\.xlsx\b|电子表格",
+                "export_pptx": r"\bPPTX?\b|PowerPoint|\.pptx\b|幻灯片"}
+    return {name for name, pattern in patterns.items() if re.search(pattern, message, re.I | re.ASCII)}
 WAITING_ANSWER = re.compile(r"(?:^|[。！？\n])\s*[*「“]*(?:我(?:现在|这就|会)?|小智)?(?:正(?:在)?|为你|为您|接下来|马上|请稍等|请稍候|稍等|稍候|等我|待我)(?:为你|为您)?[^。！？\n]{0,28}(?:查(?:询|找|看)|搜(?:索|集)|检索|读取|整理|核实|稍候|稍等)|^\s*(?:请)?稍(?:等|候)")
 NOT_READ_YET = re.compile(r"(?:还没有|尚未|未|需要先|请先)(?:读取|查看|获取).{0,18}(?:简历|诊断|附件)")
 INTERNAL_LINE = re.compile(r"^\s*(?:[-*#•]\s*)*(?:模型配置|系统提示词|调试(?:信息|日志)|测试(?:日志|配置|环境)|(?:MCP|API)\s*(?:密钥|配置|端点|地址)|(?:api_key|tool_calls|reasoning_content|temperature|max_tokens|enable_thinking|base_url))\s*\*{0,2}\s*[:：]", re.I)
@@ -375,6 +383,19 @@ async def run_model(server, history, message, context, skills, evidence, progres
     transient_retries = 0
     repairs = 0
     reviewing = False
+    requested_files = requested_exports(message)
+
+    def pending_exports():
+        return {name for name in requested_files if evidence.get(name, {}).get("status") != "ok"}
+
+    def exported_answer():
+        artifacts = [evidence[name] for name in ("export_word", "export_xlsx", "export_pptx")
+                     if evidence.get(name, {}).get("status") == "ok"]
+        parts = [user_answer(item.get("body") or item.get("summary") or item["title"]) for item in artifacts]
+        labels = {"export_word": "Word", "export_xlsx": "Excel", "export_pptx": "PPT"}
+        if pending_exports():
+            parts.append("尚未生成：" + "、".join(labels[name] for name in sorted(pending_exports())) + "。请重试这些文件。")
+        return "\n\n".join(parts)
     async with create_connected_server_and_client_session(server) as client:
         direct_messages = None
         if simple_diagnosis:
@@ -440,7 +461,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 if (
                     answer and not waiting and not not_read_claim
                     and not diagnosis_needed and not document_needed and not recruitment_needed
-                    and (not requires_web or web_attempted)
+                    and (not requires_web or web_attempted) and not pending_exports()
                 ):
                     recruitment = evidence.get("search_public_jobs") or {}
                     if ("unavailable_count" in recruitment and not orientation and not FILE_REQUEST.search(message)
@@ -465,6 +486,7 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 if repairs < 2:
                     repairs += 1
                     messages.append({"role": "user", "content": (
+                        "请继续生成尚未完成的文件，复用已有结果。" if pending_exports() else
                         "请先调用 read_diagnosis 读取已关联的简历，直接给出具体诊断。目标未定时先做通用诊断。"
                         if (diagnosis_needed or (context.get("record_id") and "read_diagnosis" not in evidence and not_read_claim)) else
                         "请先调用 read_document 读取已附文档内容，再根据读到的内容回答。"
@@ -532,15 +554,15 @@ async def run_model(server, history, message, context, skills, evidence, progres
                 content = tool_for_model(name, payload) if payload.get("status") not in {"tool_failed", "invalid_tool_or_arguments", "search_needed_first"} else payload
                 messages.append({"role": "tool", "tool_call_id": call_id,
                                  "content": json.dumps(content, ensure_ascii=False)})
-            artifacts = [evidence[name] for name in ("export_word", "export_xlsx", "export_pptx")
-                         if evidence.get(name, {}).get("status") == "ok"]
-            if artifacts:
-                return "\n\n".join(user_answer(item.get("body") or item.get("summary") or item["title"]) for item in artifacts)
+            if any(evidence.get(name, {}).get("status") == "ok" for name in EXPORT_TOOLS) and not pending_exports():
+                return exported_answer()
             if not reviewing and WEB_TOOLS & evidence.keys():
                 reviewing = True
                 await progress("review_sources")
             if step >= 3:
                 messages.append({"role": "user", "content": "请继续处理我原来请求里尚未完成的事项。已有结果可直接复用。"})
+    if any(evidence.get(name, {}).get("status") == "ok" for name in EXPORT_TOOLS):
+        return exported_answer()
     if WEB_TOOLS & evidence.keys() and not orientation:
         return web_summary(evidence)
     if provider_failure:

@@ -14,6 +14,16 @@ def _write_document(path, lines):
     document.save(path)
 
 
+@pytest.mark.parametrize("heading", ["技能证书", "资格证书"])
+def test_resume_section_heading_is_not_a_document_title(heading):
+    from app.services.document_ingest import validate_resume_document
+
+    validate_resume_document(
+        {"raw_text": f"{heading}\n教育经历：某职业学院计算机专业\n项目经历：完成数据清洗和分析"},
+        {"education": ["某职业学院"], "projects": ["数据清洗"], "skills": ["SQL"]},
+    )
+
+
 def test_disguised_report_is_rejected_before_scoring(tmp_path, monkeypatch):
     resume = tmp_path / "个人简历.docx"
     _write_document(resume, ["设备维修项目报告", "项目经历：维修一台数控车床，完成故障诊断和系统调试。", "设备经班组复检后交付。"])
