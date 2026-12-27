@@ -443,6 +443,11 @@ def test_admin_skill_import_enable_and_execute(client, monkeypatch):
     draft = result.json()
     assert client.put("/api/employment/skills", json=draft).json()["version"] == 1
     assert client.post(preview_path, json={"definition": "slug: &id test\nname: *id"}).status_code == 422
+    markdown = "  ---\r\nname: practice-review\r\ndescription: 查诊断\r\ntools: [read_diagnosis]\r\n---\r\n重点补本人任务"
+    preview = client.post(preview_path, json={"definition": markdown})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["instructions"] == "重点补本人任务"
+    assert client.post(preview_path, json={"definition": " " * 11000 + "---\nname: incomplete"}).status_code == 422
     conversation_id = client.post("/api/employment/conversations").json()["id"]
     path = f"/api/employment/conversations/{conversation_id}"
     response = client.post(f"{path}/turns", json={

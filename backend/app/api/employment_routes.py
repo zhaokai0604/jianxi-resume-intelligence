@@ -651,8 +651,11 @@ def preview_skill(payload: SkillImport, actor: ActorContext = Depends(signed_in)
     if actor.user.role != "admin":
         raise HTTPException(403, "只有管理员可以导入技能")
     try:
-        markdown = re.fullmatch(r"\s*---\r?\n(.*?)\r?\n---\r?\n(.*)", payload.definition, re.S)
-        header = markdown[1] if markdown else payload.definition
+        lines = payload.definition.lstrip().splitlines(keepends=True)
+        closing = next((i for i, line in enumerate(lines[1:], 1) if line.strip() == "---"), None) if lines and lines[0].strip() == "---" else None
+        markdown = closing is not None
+        header = "".join(lines[1:closing]) if markdown else payload.definition
+        instructions = "".join(lines[closing + 1:]) if markdown else ""
         if any(isinstance(token, yaml.AliasToken | yaml.AnchorToken | yaml.TagToken)
                for token in yaml.scan(header)):
             raise ValueError("请使用普通 YAML 字段")
@@ -663,7 +666,7 @@ def preview_skill(payload: SkillImport, actor: ActorContext = Depends(signed_in)
             slug = str(definition.get("name") or "")
             definition = {"slug": slug, "name": str(definition.get("title") or slug)[:50],
                           "description": str(definition.get("description") or "")[:180],
-                          "instructions": markdown[2].strip()[:1000],
+                          "instructions": instructions.strip()[:1000],
                           "tools": [tool for tool in (definition.get("tools") or [])
                                     if isinstance(tool, str) and tool in TOOL_NAMES][:5],
                           "enabled": False}
